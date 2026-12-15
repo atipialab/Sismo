@@ -2,68 +2,95 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
+    // ---------- Funciones de rol ----------
+    // Sin documento en /usuarios/{uid} => sin rol => acceso denegado a todo (no es un error).
     function estaAutenticado() {
       return request.auth != null;
     }
-
-    function rolDe(uid) {
-      return get(/databases/$(database)/documents/usuarios/$(uid)).data.rol;
-    }
-
-    function esAdmin() {
-      return estaAutenticado() && rolDe(request.auth.uid) == "admin";
-    }
-
-    function puedeInventario() {
+    function tieneRol() {
       return estaAutenticado() &&
-        (rolDe(request.auth.uid) == "admin" || rolDe(request.auth.uid) == "inventario");
+        exists(/databases/$(database)/documents/usuarios/$(request.auth.uid));
+    }
+    function rol() {
+      return get(/databases/$(database)/documents/usuarios/$(request.auth.uid)).data.rol;
+    }
+    function esAdmin() {
+      return tieneRol() && rol() == "admin";
+    }
+    function puedeInventario() {
+      return tieneRol() && (rol() == "admin" || rol() == "inventario");
+    }
+    function puedeLeer() {
+      return tieneRol() && rol() in ["admin", "inventario", "consulta"];
+    }
+    function textoNoVacio(v) {
+      return v is string && v.size() > 0;
     }
 
-    // Cada usuario puede leer su propio rol (y el admin, leer/escribir cualquiera).
+    // ---------- Usuarios y roles ----------
+    // Cada quien lee su propio documento; el admin lee y administra todos.
     match /usuarios/{userId} {
-      allow read: if estaAutenticado();
-      allow write: if esAdmin();
+      allow read: if estaAutenticado() && (request.auth.uid == userId || esAdmin());
+      allow create, update: if esAdmin() && request.resource.data.rol in ["admin", "inventario", "consulta"];
+      allow delete: if esAdmin();
     }
 
-    // Damnificados: cualquiera autenticado puede ver; solo admin puede crear/editar/borrar.
+    // ---------- Damnificados ----------
     match /damnificados/{docId} {
-      allow read: if estaAutenticado();
-      allow write: if esAdmin();
+      allow read: if puedeLeer();
+      allow create, update: if esAdmin()
+        && textoNoVacio(request.resource.data.nombre)
+        && textoNoVacio(request.resource.data.cedula);
+      allow delete: if esAdmin();
     }
 
-    // Inventario: cualquiera autenticado puede ver; admin e inventario pueden modificar.
+    // ---------- Inventario ----------
     match /inventario/{docId} {
-      allow read: if estaAutenticado();
-      allow write: if puedeInventario();
+      allow read: if puedeLeer();
+      allow create, update: if puedeInventario()
+        && textoNoVacio(request.resource.data.nombre)
+        && request.resource.data.stock is number
+        && request.resource.data.categoria in ["mercado", "material", "kit"];
+      allow delete: if esAdmin();
     }
 
-    // Movimientos (entradas/salidas): cualquiera autenticado puede ver;
-    // admin e inventario pueden crear; solo admin puede editar/borrar un movimiento existente.
+    // ---------- Movimientos (entradas, salidas, ajustes) ----------
+    // Se crean con el correo real de quien los hace; solo el admin puede borrarlos.
     match /movimientos/{docId} {
-      allow read: if estaAutenticado();
-      allow create: if puedeInventario();
+      allow read: if puedeLeer();
+      allow create: if puedeInventario()
+        && request.resource.data.tipo in ["entrada", "salida", "ajuste"]
+        && request.resource.data.cantidad is number
+        && (request.resource.data.tipo == "ajuste" ? request.resource.data.cantidad != 0 : request.resource.data.cantidad > 0)
+        && request.resource.data.responsable == request.auth.token.email;
       allow update, delete: if esAdmin();
     }
 
-    // Núcleo familiar (importado desde Excel, enlazado por RUD/número de formulario):
-    // cualquiera autenticado puede ver; solo admin puede importar/editar/borrar.
+    // ---------- Núcleo familiar ----------
     match /familiares/{docId} {
-      allow read: if estaAutenticado();
+      allow read: if puedeLeer();
       allow write: if esAdmin();
     }
 
-    // Resumen general del dashboard (familias, personas, viviendas por estado):
-    // cualquiera autenticado puede ver; solo admin puede importar/actualizar.
+    // ---------- Resumen del dashboard ----------
     match /resumen/{docId} {
-      allow read: if estaAutenticado();
+      allow read: if puedeLeer();
       allow write: if esAdmin();
     }
 
-    // Personas que reciben entregas pero no tienen RUD ni pertenecen a un núcleo familiar
-    // registrado: cualquiera autenticado puede ver; solo admin puede crear/editar/borrar.
+    // ---------- Personas sin RUD ----------
     match /personas_sin_rud/{docId} {
-      allow read: if estaAutenticado();
-      allow write: if esAdmin();
+      allow read: if puedeLeer();
+      allow create, update: if esAdmin() && textoNoVacio(request.resource.data.nombre);
+      allow delete: if esAdmin();
+    }
+
+    // ---------- Auditoría ----------
+    // Solo el admin la lee; admin e inventario escriben eventos; nadie edita ni borra.
+    match /auditoria/{docId} {
+      allow read: if esAdmin();
+      allow create: if puedeInventario() && request.resource.data.usuario == request.auth.token.email;
+      allow update, delete: if false;
     }
   }
 }

@@ -1,0 +1,15 @@
+{
+  "name": "Registro de damnificados — Sismo 10 de agosto",
+  "short_name": "Sismo",
+  "description": "Registro de damnificados, inventario y entregas — Alcaldía de San José, Caldas",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#E9EDEC",
+  "theme_color": "#1F4B4A",
+  "lang": "es",
+  "icons": [
+    { "src": "img/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "img/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" }
+  ]
+}

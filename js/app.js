@@ -1,16 +1,17 @@
-import { firebaseConfig } from "./firebase-config.js";
-import { initializeApp } from "https://www.gstatic.com/firebasejs/10.13.0/firebase-app.js";
 import {
-  getAuth, onAuthStateChanged, signInWithEmailAndPassword, signOut
-} from "https://www.gstatic.com/firebasejs/10.13.0/firebase-auth.js";
+  auth, db, onAuthStateChanged, signInWithEmailAndPassword, signOut,
+  collection, doc, addDoc, updateDoc, deleteDoc, getDoc, getDocs, setDoc,
+  onSnapshot, runTransaction, serverTimestamp, query, orderBy, writeBatch, increment, Timestamp
+} from "./firebase.js";
 import {
-  getFirestore, collection, doc, addDoc, updateDoc, deleteDoc, getDoc, getDocs, setDoc,
-  onSnapshot, runTransaction, serverTimestamp, query, orderBy, writeBatch
-} from "https://www.gstatic.com/firebasejs/10.13.0/firebase-firestore.js";
-
-const app = initializeApp(firebaseConfig);
-const auth = getAuth(app);
-const db = getFirestore(app);
+  formatearFecha, fechaMov, escapeHtml, etiquetaCategoria, etiquetaTipoMov, normalizarTexto,
+  buscarColumna, esAfirmativo, numeroRud, cedulaNormalizada, num, debounce, fechaDesdeInput
+} from "./utils.js";
+import { registrarAuditoria, snapshotDe, initAuditoria } from "./auditoria.js";
+import { initUsuarios } from "./usuarios.js";
+import { generarComprobante } from "./comprobante.js";
+import { abrirEscaner } from "./escaner.js";
+import { initInformes } from "./informes.js";
 
 // ---------- Estado local (se llena con los listeners en tiempo real) ----------
 let damnificados = [];
@@ -42,18 +43,28 @@ loginForm.addEventListener("submit", async (e) => {
   }
 });
 
-document.getElementById("logout-btn").addEventListener("click", () => signOut(auth));
+document.getElementById("logout-btn").addEventListener("click", () => signOut(auth).then(() => location.reload()));
+document.getElementById("sin-rol-salir").addEventListener("click", () => signOut(auth).then(() => location.reload()));
 
 onAuthStateChanged(auth, async (user) => {
   if (user) {
     loginScreen.hidden = true;
-    appShell.hidden = false;
     document.getElementById("session-email").textContent = user.email;
-    await cargarRol(user);
+    const tieneRol = await cargarRol(user);
+    if (!tieneRol) {
+      appShell.hidden = true;
+      document.getElementById("sin-rol-email").textContent = user.email;
+      document.getElementById("sin-rol-uid").textContent = user.uid;
+      document.getElementById("sin-rol-screen").hidden = false;
+      return;
+    }
+    document.getElementById("sin-rol-screen").hidden = true;
+    appShell.hidden = false;
     iniciarListeners();
   } else {
     loginScreen.hidden = false;
     appShell.hidden = true;
+    document.getElementById("sin-rol-screen").hidden = true;
     rolActual = null;
   }
 });
@@ -63,19 +74,23 @@ onAuthStateChanged(auth, async (user) => {
 // ============================================================
 let rolActual = "consulta"; // valor por defecto más restrictivo, hasta confirmar el real
 
+// Devuelve false si el usuario no tiene un rol válido (en ese caso las reglas de Firestore
+// le niegan todo, y la app muestra una pantalla explicándolo en vez de fallar en silencio).
 async function cargarRol(user) {
   try {
     const snap = await getDoc(doc(db, "usuarios", user.uid));
-    rolActual = snap.exists() ? (snap.data().rol || "consulta") : "consulta";
-    if (!snap.exists()) {
-      mostrarToast("Tu usuario no tiene un rol asignado todavía. Pídele al administrador que te lo configure. Por ahora solo puedes consultar.", true);
-    }
+    const rol = snap.exists() ? snap.data().rol : null;
+    if (!["admin", "inventario", "consulta"].includes(rol)) { rolActual = null; return false; }
+    rolActual = rol;
   } catch (err) {
-    rolActual = "consulta";
+    console.error(err);
+    rolActual = null;
+    return false;
   }
   document.getElementById("session-rol").textContent =
     { admin: "Administrador", inventario: "Inventario", consulta: "Solo consulta" }[rolActual] || rolActual;
   aplicarPermisos();
+  return true;
 }
 
 function aplicarPermisos() {
@@ -92,6 +107,7 @@ function aplicarPermisos() {
   document.getElementById("btn-agregar-item").hidden = !puedeInventario;
   document.getElementById("btn-importar-inventario").hidden = !puedeInventario;
   document.getElementById("btn-recalcular-stock").hidden = !(rolActual === "admin");
+  document.querySelectorAll("[data-solo-admin]").forEach((el) => { el.hidden = rolActual !== "admin"; });
   document.getElementById("btn-registrar-entrada").hidden = !puedeInventario;
   document.getElementById("btn-registrar-salida").hidden = !puedeInventario;
 
@@ -108,7 +124,13 @@ document.querySelectorAll(".nav-item").forEach((btn) => {
     document.querySelectorAll(".panel").forEach((p) => p.classList.remove("is-active"));
     btn.classList.add("is-active");
     document.getElementById(btn.dataset.panel).classList.add("is-active");
+    document.querySelector(".sidebar").classList.remove("is-open");
+    if (btn.dataset.panel === "panel-duplicados") renderDuplicados();
   });
+});
+
+document.getElementById("menu-toggle").addEventListener("click", () => {
+  document.querySelector(".sidebar").classList.toggle("is-open");
 });
 
 // ============================================================
@@ -166,6 +188,7 @@ function iniciarListeners() {
   onSnapshot(query(collection(db, "damnificados"), orderBy("nombre")), (snap) => {
     damnificados = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
     renderDamnificados();
+    renderDuplicadosSiActivo();
     renderReporteSiHayBusqueda();
     renderDashboard();
   });
@@ -178,6 +201,7 @@ function iniciarListeners() {
 
   onSnapshot(query(collection(db, "movimientos"), orderBy("fecha", "desc")), (snap) => {
     movimientos = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+    reconstruirConteos();
     renderMovimientos();
     renderDamnificados();
     renderReporteSiHayBusqueda();
@@ -246,10 +270,22 @@ formDamnificado.addEventListener("submit", async (e) => {
     infraestructuraVialAfectada: document.getElementById("damnificado-via-afectada").checked,
     personas: Number(document.getElementById("damnificado-habitantes").value) || 1,
   };
+  const idEdicion = document.getElementById("damnificado-id").value;
+  const duplicado = buscarDuplicadoDamnificado(datos, idEdicion);
+  if (duplicado) {
+    errorEl.textContent = duplicado;
+    errorEl.hidden = false;
+    return;
+  }
   try {
-    const id = document.getElementById("damnificado-id").value;
+    const id = idEdicion;
     if (id) {
+      const original = damnificados.find((x) => x.id === id) || {};
+      const cambios = Object.keys(datos)
+        .filter((k) => JSON.stringify(original[k] ?? "") !== JSON.stringify(datos[k] ?? ""))
+        .map((k) => `${k}: ${JSON.stringify(original[k] ?? "")} → ${JSON.stringify(datos[k])}`);
       await updateDoc(doc(db, "damnificados", id), datos);
+      if (cambios.length) registrarAuditoria("Editó damnificado", `${datos.nombre} (CC ${datos.cedula}) — ${cambios.join("; ")}`);
       mostrarToast("Damnificado actualizado.");
     } else {
       await addDoc(collection(db, "damnificados"), {
@@ -257,6 +293,7 @@ formDamnificado.addEventListener("submit", async (e) => {
         fechaRegistro: serverTimestamp(),
         registradoPor: auth.currentUser.email,
       });
+      registrarAuditoria("Registró damnificado", `${datos.nombre} (CC ${datos.cedula}, RUD ${datos.rud})`);
       mostrarToast("Damnificado registrado.");
     }
     formDamnificado.reset();
@@ -268,16 +305,70 @@ formDamnificado.addEventListener("submit", async (e) => {
   }
 });
 
+// Conteos de entregas por persona y categoría, calculados una sola vez por cambio en movimientos
+// (antes se recorría todo el historial por cada fila de cada tabla).
+let conteosEntregas = new Map();
+function reconstruirConteos() {
+  conteosEntregas = new Map();
+  movimientos.forEach((m) => {
+    if (m.tipo !== "salida") return;
+    const dueno = m.damnificadoId || m.personaSinRudId;
+    if (!dueno) return;
+    const k = `${dueno}|${m.categoria}`;
+    conteosEntregas.set(k, (conteosEntregas.get(k) || 0) + 1);
+  });
+}
 function contarEntregas(damnificadoId, categoria) {
-  return movimientos.filter(
-    (m) => m.tipo === "salida" && m.damnificadoId === damnificadoId && m.categoria === categoria
-  ).length;
+  return conteosEntregas.get(`${damnificadoId}|${categoria}`) || 0;
+}
+
+// ---------- Paginación de tablas largas ----------
+const TAM_PAGINA = 50;
+const paginasActuales = {};
+function paginar(clave, lista, contenedorId, rerender) {
+  const total = lista.length;
+  const totalPaginas = Math.max(1, Math.ceil(total / TAM_PAGINA));
+  const p = Math.min(Math.max(1, paginasActuales[clave] || 1), totalPaginas);
+  paginasActuales[clave] = p;
+  const cont = document.getElementById(contenedorId);
+  if (cont) {
+    cont.innerHTML = total <= TAM_PAGINA ? "" : `
+      <button type="button" class="btn btn-ghost btn-small" data-pg="-1" ${p === 1 ? "disabled" : ""}>‹ Anterior</button>
+      <span>Página ${p} de ${totalPaginas} · ${total} registros</span>
+      <button type="button" class="btn btn-ghost btn-small" data-pg="1" ${p === totalPaginas ? "disabled" : ""}>Siguiente ›</button>`;
+    cont.querySelectorAll("button").forEach((b) => b.addEventListener("click", () => {
+      paginasActuales[clave] = p + Number(b.dataset.pg);
+      rerender();
+    }));
+  }
+  return lista.slice((p - 1) * TAM_PAGINA, p * TAM_PAGINA);
+}
+
+// Devuelve un texto de error si la cédula o el RUD ya los tiene otro damnificado.
+// Al editar, solo se valida el dato que realmente cambió (no se bloquea por duplicados antiguos).
+function buscarDuplicadoDamnificado(datos, idActual) {
+  const original = idActual ? damnificados.find((x) => x.id === idActual) : null;
+  const ced = cedulaNormalizada(datos.cedula);
+  const rud = numeroRud(datos.rud);
+  const cedCambio = !original || cedulaNormalizada(original.cedula) !== ced;
+  const rudCambio = !original || numeroRud(original.rud) !== rud;
+  for (const d of damnificados) {
+    if (d.id === idActual) continue;
+    if (cedCambio && ced && cedulaNormalizada(d.cedula) === ced) {
+      return `Ya existe un damnificado con la cédula ${datos.cedula}: ${d.nombre} (RUD ${d.rud}).`;
+    }
+    if (rudCambio && rud !== null && numeroRud(d.rud) === rud) {
+      return `Ya existe un damnificado con el RUD ${datos.rud}: ${d.nombre} (CC ${d.cedula}).`;
+    }
+  }
+  return "";
 }
 
 function renderDamnificados() {
   const tbody = document.getElementById("tabla-damnificados");
   const filtro = document.getElementById("buscar-damnificado").value.trim().toLowerCase();
   const filtrados = damnificados.filter((d) => coincideBusqueda(d, filtro));
+  const visibles = paginar("damnificados", filtrados, "pager-damnificados", renderDamnificados);
 
   if (filtrados.length === 0) {
     tbody.innerHTML = `<tr class="empty-row"><td colspan="8">${
@@ -286,7 +377,7 @@ function renderDamnificados() {
     return;
   }
 
-  tbody.innerHTML = filtrados.map((d) => `
+  tbody.innerHTML = visibles.map((d) => `
     <tr>
       <td>${escapeHtml(d.nombre)}</td>
       <td>${escapeHtml(d.cedula)}</td>
@@ -312,10 +403,15 @@ function renderDamnificados() {
     btn.addEventListener("click", async () => {
       const d = damnificados.find((x) => x.id === btn.dataset.eliminarDamnificado);
       if (!d) return;
-      if (confirm(`¿Eliminar a ${d.nombre} (CC ${d.cedula}, RUD ${d.rud})? Esta acción no se puede deshacer. El historial de entregas que ya se le registraron se conserva, pero quedará sin damnificado asociado.`)) {
+      const nEntregas = movimientos.filter((m) => m.tipo === "salida" && m.damnificadoId === d.id).length;
+      if (confirm(`¿Eliminar a ${d.nombre} (CC ${d.cedula}, RUD ${d.rud})?\n\n` +
+        `${nEntregas ? `Tiene ${nEntregas} registro(s) de entrega: se conservan en el historial, pero quedarán sin damnificado asociado.` : "No tiene entregas registradas."}\n\n` +
+        `Queda guardada una copia en Auditoría y podrás restaurarla desde allí.`)) {
         try {
           await deleteDoc(doc(db, "damnificados", d.id));
-          mostrarToast("Damnificado eliminado.");
+          await registrarAuditoria("Eliminó damnificado", `${d.nombre} (CC ${d.cedula}, RUD ${d.rud}) — ${nEntregas} entrega(s) asociadas`,
+            { coleccion: "damnificados", docId: d.id, snapshot: snapshotDe(d) });
+          mostrarToast("Damnificado eliminado (se puede restaurar desde Auditoría).");
         } catch (err) {
           mostrarToast("No se pudo eliminar. Intenta de nuevo.", true);
         }
@@ -369,11 +465,6 @@ document.getElementById("btn-registrar-damnificado").addEventListener("click", (
     `<p class="empty-state">Guarda primero el damnificado; una vez guardado, edítalo de nuevo para agregarle integrantes del núcleo familiar.</p>`;
 });
 
-function numeroRud(valor) {
-  const digitos = String(valor ?? "").replace(/\D/g, "");
-  return digitos ? parseInt(digitos, 10) : null;
-}
-
 function renderNucleoFamiliarEnModal(d) {
   const cont = document.getElementById("damnificado-nucleo-familiar");
   const num = numeroRud(d.rud);
@@ -424,7 +515,10 @@ function renderNucleoFamiliarEnModal(d) {
     btn.addEventListener("click", async () => {
       if (confirm("¿Eliminar este integrante del núcleo familiar?")) {
         try {
+          const fam = familiares.find((x) => x.id === btn.dataset.eliminarFamiliar);
           await deleteDoc(doc(db, "familiares", btn.dataset.eliminarFamiliar));
+          if (fam) registrarAuditoria("Eliminó integrante", `${fam.nombreCompleto} (Doc. ${fam.numeroDocumento || "—"}) del formulario ${fam.formulario}`,
+            { coleccion: "familiares", docId: fam.id, snapshot: snapshotDe(fam) });
         } catch (err) {
           mostrarToast("No se pudo eliminar el integrante.", true);
         }
@@ -453,6 +547,12 @@ function renderNucleoFamiliarEnModal(d) {
         errorEl.hidden = false;
         return;
       }
+      const docNorm = cedulaNormalizada(numeroDocumento);
+      if (docNorm) {
+        const repetido = familiares.find((f) => cedulaNormalizada(f.numeroDocumento) === docNorm)
+          || damnificados.find((x) => cedulaNormalizada(x.cedula) === docNorm);
+        if (repetido && !confirm(`Ese documento ya aparece registrado (${repetido.nombreCompleto || repetido.nombre}). ¿Agregarlo de todos modos?`)) return;
+      }
       try {
         await addDoc(collection(db, "familiares"), {
           formulario: String(numRud),
@@ -473,7 +573,7 @@ function renderNucleoFamiliarEnModal(d) {
   }
 }
 
-document.getElementById("buscar-damnificado").addEventListener("input", renderDamnificados);
+document.getElementById("buscar-damnificado").addEventListener("input", () => { paginasActuales.damnificados = 1; renderDamnificados(); });
 
 function coincideBusqueda(d, filtro) {
   if (!filtro) return true;
@@ -492,6 +592,7 @@ formItem.addEventListener("submit", async (e) => {
     categoria: document.getElementById("item-categoria").value,
     nombre: document.getElementById("item-nombre").value.trim(),
     unidad: document.getElementById("item-unidad").value.trim(),
+    minimo: Number(document.getElementById("item-minimo").value) || 0,
   };
   try {
     const id = document.getElementById("item-id").value;
@@ -499,10 +600,25 @@ formItem.addEventListener("submit", async (e) => {
       await updateDoc(doc(db, "inventario", id), datos);
       mostrarToast("Artículo actualizado.");
     } else {
-      await addDoc(collection(db, "inventario"), {
-        ...datos,
-        stock: Number(document.getElementById("item-stock").value) || 0,
-      });
+      const repetido = inventario.find((i) => i.categoria === datos.categoria && normalizarTexto(i.nombre) === normalizarTexto(datos.nombre));
+      if (repetido) {
+        errorEl.textContent = `Ya existe "${repetido.nombre}" en esta categoría. Registra una entrada en vez de crear otro artículo.`;
+        errorEl.hidden = false;
+        return;
+      }
+      // El stock inicial se registra también como una ENTRADA, para que el historial siempre cuadre con el stock.
+      const stockInicial = Number(document.getElementById("item-stock").value) || 0;
+      const ref = doc(collection(db, "inventario"));
+      const batch = writeBatch(db);
+      batch.set(ref, { ...datos, stock: stockInicial });
+      if (stockInicial > 0) {
+        batch.set(doc(collection(db, "movimientos")), {
+          tipo: "entrada", categoria: datos.categoria, itemId: ref.id, itemNombre: datos.nombre,
+          cantidad: stockInicial, procedencia: "Stock inicial", fecha: serverTimestamp(),
+          responsable: auth.currentUser.email,
+        });
+      }
+      await batch.commit();
       mostrarToast("Artículo agregado al inventario.");
     }
     formItem.reset();
@@ -528,6 +644,7 @@ function abrirEdicionItem(id) {
   document.getElementById("item-categoria").value = i.categoria || "mercado";
   document.getElementById("item-nombre").value = i.nombre || "";
   document.getElementById("item-unidad").value = i.unidad || "";
+  document.getElementById("item-minimo").value = i.minimo || 0;
   document.getElementById("modal-item-titulo").textContent = "Editar artículo del inventario";
   // El stock no se edita aquí para no descuadrar el historial de entradas/salidas;
   // se ajusta registrando una entrada o salida.
@@ -555,7 +672,8 @@ function renderTablaInventario(categoria, tbodyId) {
     <tr>
       <td>${escapeHtml(i.nombre)}</td>
       <td>${escapeHtml(i.unidad)}</td>
-      <td>${i.stock <= 0 ? `<span class="badge badge-low">0 — agotado</span>` : i.stock}</td>
+      <td>${i.stock <= 0 ? `<span class="badge badge-low">0 — agotado</span>`
+        : (i.minimo > 0 && i.stock <= i.minimo ? `${i.stock} <span class="badge badge-low">bajo (mín. ${i.minimo})</span>` : i.stock)}</td>
       <td>
         ${(rolActual === "admin" || rolActual === "inventario") ? `<button class="btn btn-ghost btn-small" data-editar-item="${i.id}">Editar</button>` : ""}
         ${rolActual === "admin" ? `<button class="btn btn-ghost btn-small" data-eliminar-item="${i.id}">Eliminar</button>` : ""}
@@ -569,8 +687,11 @@ function renderTablaInventario(categoria, tbodyId) {
 
   tbody.querySelectorAll("[data-eliminar-item]").forEach((btn) => {
     btn.addEventListener("click", async () => {
-      if (confirm("¿Eliminar este artículo del inventario?")) {
-        await deleteDoc(doc(db, "inventario", btn.dataset.eliminarItem));
+      const item = inventario.find((x) => x.id === btn.dataset.eliminarItem);
+      if (item && confirm(`¿Eliminar "${item.nombre}" del inventario? Su historial de movimientos se conserva. Queda una copia en Auditoría.`)) {
+        await deleteDoc(doc(db, "inventario", item.id));
+        registrarAuditoria("Eliminó artículo", `${etiquetaCategoria(item.categoria)} — ${item.nombre} (stock ${item.stock})`,
+          { coleccion: "inventario", docId: item.id, snapshot: snapshotDe(item) });
       }
     });
   });
@@ -599,52 +720,119 @@ function actualizarInfoStockSalida() {
 }
 
 // ============================================================
-// RECALCULAR STOCK SEGÚN LAS SALIDAS YA REGISTRADAS
-// (útil cuando una reimportación del Excel de inventario pisó el stock
-// y dejó las entregas ya hechas sin descontar)
+// CONCILIAR STOCK
+// Regla: stock = entradas − salidas + ajustes (según el historial de movimientos).
+// Es seguro ejecutarlo varias veces: si todo cuadra, no cambia nada.
 // ============================================================
-document.getElementById("btn-recalcular-stock").addEventListener("click", async () => {
-  const totalSalidasPorItem = new Map();
+function totalesPorItem() {
+  const t = new Map();
   movimientos.forEach((m) => {
-    if (m.tipo !== "salida" || !m.itemId) return;
-    totalSalidasPorItem.set(m.itemId, (totalSalidasPorItem.get(m.itemId) || 0) + (Number(m.cantidad) || 0));
+    if (!m.itemId) return;
+    const x = t.get(m.itemId) || { entradas: 0, salidas: 0, ajustes: 0 };
+    if (m.tipo === "entrada") x.entradas += num(m.cantidad);
+    else if (m.tipo === "salida") x.salidas += num(m.cantidad);
+    else if (m.tipo === "ajuste") x.ajustes += num(m.cantidad);
+    t.set(m.itemId, x);
+  });
+  return t;
+}
+
+document.getElementById("btn-recalcular-stock").addEventListener("click", async () => {
+  const totales = totalesPorItem();
+  const sinHistorial = []; // tienen stock pero ninguna entrada ni ajuste registrados
+  const descuadrados = []; // tienen historial de entradas pero el stock no coincide
+
+  inventario.forEach((i) => {
+    const t = totales.get(i.id) || { entradas: 0, salidas: 0, ajustes: 0 };
+    if (t.entradas === 0 && t.ajustes === 0) {
+      if ((i.stock || 0) !== 0 || t.salidas > 0) sinHistorial.push({ i, t });
+      return;
+    }
+    const esperado = t.entradas - t.salidas + t.ajustes;
+    if (Math.abs((i.stock || 0) - esperado) > 1e-9) descuadrados.push({ i, t, esperado });
   });
 
-  const itemsAAjustar = inventario.filter((i) => totalSalidasPorItem.has(i.id));
-  if (itemsAAjustar.length === 0) {
-    mostrarToast("No hay salidas registradas para descontar.", true);
+  if (sinHistorial.length === 0 && descuadrados.length === 0) {
+    mostrarToast("El stock de todos los artículos cuadra con el historial de movimientos.");
     return;
   }
 
-  const resumen = itemsAAjustar
-    .map((i) => `${i.nombre}: ${i.stock} − ${totalSalidasPorItem.get(i.id)} = ${i.stock - totalSalidasPorItem.get(i.id)}`)
-    .slice(0, 10)
-    .join("\n");
-  const masTexto = itemsAAjustar.length > 10 ? `\n… y ${itemsAAjustar.length - 10} artículo(s) más.` : "";
-
-  if (!confirm(
-    `Esto le va a restar a CADA artículo el total de todas sus salidas ya registradas en el historial, de una sola vez:\n\n${resumen}${masTexto}\n\n` +
-    `Úsalo solo si el stock actual todavía NO tiene esas salidas descontadas (por ejemplo, después de reimportar el Excel de inventario). ` +
-    `Si ya estaban descontadas, esto las restaría dos veces. ¿Continuar?`
-  )) {
-    return;
+  let yaDescontadas = false;
+  if (sinHistorial.length > 0) {
+    yaDescontadas = confirm(
+      `${sinHistorial.length} artículo(s) tienen stock pero NO tienen ninguna entrada registrada en el historial ` +
+      `(por ejemplo, vinieron de un Excel de inventario).\n\n` +
+      `Para ordenarlos se les crea un "saldo inicial". Pregunta clave:\n` +
+      `¿El stock que ves HOY ya tiene descontadas las entregas registradas?\n\n` +
+      `Aceptar = SÍ ya están descontadas (saldo inicial = stock actual + salidas)\n` +
+      `Cancelar = NO, el stock es lo recibido en total (saldo inicial = stock actual, y se le restan las salidas)`
+    );
   }
+
+  const plan = [];
+  sinHistorial.forEach(({ i, t }) => {
+    const saldoInicial = yaDescontadas ? (i.stock || 0) + t.salidas : (i.stock || 0);
+    plan.push({ i, saldoInicial, nuevoStock: saldoInicial - t.salidas, texto: `${i.nombre}: saldo inicial ${saldoInicial}, salidas ${t.salidas} → stock ${saldoInicial - t.salidas}` });
+  });
+  descuadrados.forEach(({ i, esperado }) => {
+    plan.push({ i, saldoInicial: null, nuevoStock: esperado, texto: `${i.nombre}: stock ${i.stock || 0} → ${esperado} (según entradas − salidas ± ajustes)` });
+  });
+
+  const vista = plan.slice(0, 12).map((x) => x.texto).join("\n") + (plan.length > 12 ? `\n… y ${plan.length - 12} más.` : "");
+  if (!confirm(`Se van a corregir ${plan.length} artículo(s):\n\n${vista}\n\n¿Aplicar?`)) return;
 
   try {
-    for (const item of itemsAAjustar) {
-      const totalSalidas = totalSalidasPorItem.get(item.id);
-      await updateDoc(doc(db, "inventario", item.id), { stock: (item.stock || 0) - totalSalidas });
+    const LOTE = 150;
+    for (let k = 0; k < plan.length; k += LOTE) {
+      const batch = writeBatch(db);
+      plan.slice(k, k + LOTE).forEach(({ i, saldoInicial, nuevoStock }) => {
+        batch.update(doc(db, "inventario", i.id), { stock: nuevoStock });
+        if (saldoInicial !== null && saldoInicial !== 0) {
+          batch.set(doc(collection(db, "movimientos")), {
+            tipo: saldoInicial > 0 ? "entrada" : "ajuste", categoria: i.categoria, itemId: i.id, itemNombre: i.nombre,
+            cantidad: saldoInicial, procedencia: "Saldo inicial (conciliación)", fecha: serverTimestamp(),
+            responsable: auth.currentUser.email,
+          });
+        }
+      });
+      await batch.commit();
     }
-    mostrarToast(`Stock recalculado en ${itemsAAjustar.length} artículo(s).`);
+    registrarAuditoria("Concilió stock", `${plan.length} artículo(s): ${plan.slice(0, 8).map((x) => x.texto).join("; ")}`);
+    mostrarToast(`Stock conciliado en ${plan.length} artículo(s).`);
   } catch (err) {
     console.error(err);
-    mostrarToast("No se pudo recalcular el stock.", true);
+    mostrarToast("No se pudo conciliar el stock.", true);
   }
 });
+
+// Cambia el stock de un artículo y deja el movimiento correspondiente, en una sola transacción.
+async function moverStock(itemId, { delta, reemplazarPor, tipo, procedencia }) {
+  await runTransaction(db, async (tx) => {
+    const ref = doc(db, "inventario", itemId);
+    const snap = await tx.get(ref);
+    if (!snap.exists()) throw new Error("ITEM_NO_EXISTE");
+    const it = snap.data();
+    const stockActual = it.stock || 0;
+    const d = reemplazarPor !== undefined ? reemplazarPor - stockActual : delta;
+    if (!d) return;
+    tx.update(ref, { stock: stockActual + d });
+    tx.set(doc(collection(db, "movimientos")), {
+      tipo: tipo || (d > 0 ? "entrada" : "ajuste"), categoria: it.categoria, itemId, itemNombre: it.nombre,
+      cantidad: d, procedencia: procedencia || null, fecha: serverTimestamp(),
+      responsable: auth.currentUser.email,
+    });
+  });
+}
 
 // ============================================================
 // MOVIMIENTOS: ENTRADA
 // ============================================================
+// Si el usuario indicó la fecha real del movimiento, se guarda aparte de la fecha de registro.
+function fechaEntregaCampos(valorInput) {
+  const f = fechaDesdeInput(valorInput);
+  return f ? { fechaEntrega: Timestamp.fromDate(f) } : {};
+}
+
 const formEntrada = document.getElementById("form-entrada");
 formEntrada.addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -671,6 +859,7 @@ formEntrada.addEventListener("submit", async (e) => {
         itemNombre: item.nombre,
         cantidad,
         procedencia: document.getElementById("entrada-procedencia").value.trim() || null,
+        ...fechaEntregaCampos(document.getElementById("entrada-fecha").value),
         fecha: serverTimestamp(),
         responsable: auth.currentUser.email,
       });
@@ -911,6 +1100,9 @@ formSalida.addEventListener("submit", async (e) => {
     return;
   }
 
+  const entregaId = doc(collection(db, "movimientos")).id;
+  const camposFecha = fechaEntregaCampos(document.getElementById("salida-fecha").value);
+  const lineasCopia = lineasEntregaActuales.map((l) => ({ ...l }));
   try {
     await runTransaction(db, async (tx) => {
       // Firestore exige leer todo antes de escribir nada dentro de una misma transacción.
@@ -936,23 +1128,36 @@ formSalida.addEventListener("submit", async (e) => {
           entregadoNombre,
           entregadoDocumento,
           entregadoParentesco,
+          entregaId,
+          ...camposFecha,
           fecha: serverTimestamp(),
           responsable: auth.currentUser.email,
         });
       });
     });
     mostrarToast(`Entrega registrada con ${lineasEntregaActuales.length} artículo(s).`);
+    const movsComprobante = lineasCopia.map((l) => ({
+      entregaId, categoria: l.categoria, itemNombre: l.itemNombre, cantidad: l.cantidad,
+      ...datosBeneficiario, entregadoNombre, entregadoDocumento, entregadoParentesco,
+      fecha: Timestamp.now(), ...camposFecha, responsable: auth.currentUser.email,
+    }));
+    const hogarComprobante = datosBeneficiario.damnificadoId ? damnificados.find((d) => d.id === datosBeneficiario.damnificadoId) : null;
     formSalida.reset();
     resultadosSalida.innerHTML = "";
     limpiarSeleccionSalida();
     lineasEntregaActuales = [];
     renderLineasEntrega();
     cerrarModal("modal-salida");
+    if (confirm("Entrega registrada.\n\n¿Generar el comprobante en PDF para que firme quien recibe?")) {
+      generarComprobante(movsComprobante, { hogar: hogarComprobante });
+    }
   } catch (err) {
     if (typeof err.message === "string" && err.message.startsWith("STOCK_INSUFICIENTE:")) {
       errorEl.textContent = `No hay suficiente stock de "${err.message.split(":")[1]}" para completar esta entrega. No se guardó ningún artículo.`;
     } else {
-      errorEl.textContent = "No se pudo registrar la entrega.";
+      errorEl.textContent = navigator.onLine
+        ? "No se pudo registrar la entrega."
+        : "Sin conexión: las entregas necesitan internet para descontar el stock de forma segura. Intenta de nuevo cuando vuelva la señal.";
     }
     errorEl.hidden = false;
   }
@@ -972,22 +1177,36 @@ function formatEntregadoA(m) {
 
 function renderMovimientos() {
   const tbody = document.getElementById("tabla-movimientos");
+  const visibles = paginar("movimientos", movimientos, "pager-movimientos", renderMovimientos);
   if (movimientos.length === 0) {
     tbody.innerHTML = `<tr class="empty-row"><td colspan="8">Todavía no hay movimientos registrados.</td></tr>`;
     return;
   }
-  tbody.innerHTML = movimientos.map((m) => `
+  tbody.innerHTML = visibles.map((m) => `
     <tr>
-      <td>${formatearFecha(m.fecha)}</td>
-      <td>${m.tipo === "entrada" ? "Entrada" : "Salida"}</td>
+      <td>${formatearFecha(fechaMov(m))}</td>
+      <td>${etiquetaTipoMov(m.tipo)}</td>
       <td>${etiquetaCategoria(m.categoria)}</td>
       <td>${escapeHtml(m.itemNombre)}</td>
       <td>${m.cantidad}</td>
-      <td>${m.tipo === "salida" ? escapeHtml(formatEntregadoA(m)) : "—"}</td>
+      <td>${m.tipo === "salida" ? escapeHtml(formatEntregadoA(m)) : (m.procedencia ? escapeHtml(m.procedencia) : "—")}</td>
       <td>${escapeHtml(m.responsable || "—")}</td>
-      <td>${rolActual === "admin" ? `<button class="btn btn-ghost btn-small" data-eliminar-movimiento="${m.id}">Eliminar</button>` : ""}</td>
+      <td>
+        ${m.tipo === "salida" ? `<button class="btn btn-ghost btn-small" data-comprobante="${m.id}">Comprobante</button>` : ""}
+        ${rolActual === "admin" ? `<button class="btn btn-ghost btn-small" data-eliminar-movimiento="${m.id}">Eliminar</button>` : ""}
+      </td>
     </tr>
   `).join("");
+
+  tbody.querySelectorAll("[data-comprobante]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const m = movimientos.find((x) => x.id === btn.dataset.comprobante);
+      if (!m) return;
+      const grupo = m.entregaId ? movimientos.filter((x) => x.entregaId === m.entregaId) : [m];
+      const hogar = m.damnificadoId ? damnificados.find((d) => d.id === m.damnificadoId) : null;
+      generarComprobante(grupo, { hogar });
+    });
+  });
 
   tbody.querySelectorAll("[data-eliminar-movimiento]").forEach((btn) => {
     btn.addEventListener("click", () => eliminarMovimiento(btn.dataset.eliminarMovimiento));
@@ -998,7 +1217,7 @@ async function eliminarMovimiento(id) {
   const m = movimientos.find((x) => x.id === id);
   if (!m) return;
 
-  const descripcion = `${m.tipo === "entrada" ? "Entrada" : "Salida"} de ${m.cantidad} ${etiquetaCategoria(m.categoria)} — ${m.itemNombre}`;
+  const descripcion = `${etiquetaTipoMov(m.tipo)} de ${m.cantidad} ${etiquetaCategoria(m.categoria)} — ${m.itemNombre}`;
   if (!confirm(`¿Eliminar este movimiento?\n\n${descripcion}\n\nEsto también ajusta el stock del artículo para revertir el efecto de este movimiento.`)) {
     return;
   }
@@ -1017,6 +1236,7 @@ async function eliminarMovimiento(id) {
       }
       tx.delete(movRef);
     });
+    registrarAuditoria("Eliminó movimiento", `${descripcion}${m.entregadoNombre ? ` (a ${m.entregadoNombre})` : ""} — stock revertido`);
     mostrarToast("Movimiento eliminado y stock ajustado.");
   } catch (err) {
     console.error(err);
@@ -1056,7 +1276,7 @@ function tarjetaEntregas(nombre, subtitulo, historial, conteos) {
               ? `<tr class="empty-row"><td colspan="6">Todavía no ha recibido entregas.</td></tr>`
               : historial.map((m) => `
                   <tr>
-                    <td>${formatearFecha(m.fecha)}</td>
+                    <td>${formatearFecha(fechaMov(m))}</td>
                     <td>${etiquetaCategoria(m.categoria)}</td>
                     <td>${escapeHtml(m.itemNombre)}</td>
                     <td>${m.cantidad}</td>
@@ -1085,7 +1305,7 @@ function renderReporteSiHayBusqueda() {
     const entregasMercado = movimientos.filter((m) => m.tipo === "salida" && m.damnificadoId === d.id && m.categoria === "mercado");
     const entregasMaterial = movimientos.filter((m) => m.tipo === "salida" && m.damnificadoId === d.id && m.categoria === "material");
     const entregasKit = movimientos.filter((m) => m.tipo === "salida" && m.damnificadoId === d.id && m.categoria === "kit");
-    const historial = [...entregasMercado, ...entregasMaterial, ...entregasKit].sort((a, b) => (b.fecha?.seconds || 0) - (a.fecha?.seconds || 0));
+    const historial = [...entregasMercado, ...entregasMaterial, ...entregasKit].sort((a, b) => (fechaMov(b)?.seconds || 0) - (fechaMov(a)?.seconds || 0));
     bloques.push(tarjetaEntregas(
       d.nombre,
       `CC ${escapeHtml(d.cedula)} · RUD ${escapeHtml(d.rud)}`,
@@ -1098,7 +1318,7 @@ function renderReporteSiHayBusqueda() {
     const entregasMercado = movimientos.filter((m) => m.tipo === "salida" && m.personaSinRudId === p.id && m.categoria === "mercado");
     const entregasMaterial = movimientos.filter((m) => m.tipo === "salida" && m.personaSinRudId === p.id && m.categoria === "material");
     const entregasKit = movimientos.filter((m) => m.tipo === "salida" && m.personaSinRudId === p.id && m.categoria === "kit");
-    const historial = [...entregasMercado, ...entregasMaterial, ...entregasKit].sort((a, b) => (b.fecha?.seconds || 0) - (a.fecha?.seconds || 0));
+    const historial = [...entregasMercado, ...entregasMaterial, ...entregasKit].sort((a, b) => (fechaMov(b)?.seconds || 0) - (fechaMov(a)?.seconds || 0));
     bloques.push(tarjetaEntregas(
       p.nombre,
       `${p.cedula ? `CC ${escapeHtml(p.cedula)} · ` : ""}Sin RUD ni núcleo familiar asociado`,
@@ -1113,26 +1333,6 @@ function renderReporteSiHayBusqueda() {
   }
 
   contenedor.innerHTML = bloques.join("<hr style='margin:1.5rem 0;border:none;border-top:1px solid var(--color-border)'>");
-}
-
-// ============================================================
-// UTILIDADES
-// ============================================================
-function formatearFecha(ts) {
-  if (!ts || !ts.seconds) return "Justo ahora";
-  return new Date(ts.seconds * 1000).toLocaleString("es-CO", {
-    day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit"
-  });
-}
-
-function escapeHtml(str) {
-  return String(str ?? "").replace(/[&<>"']/g, (c) => ({
-    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
-  }[c]));
-}
-
-function etiquetaCategoria(cat) {
-  return { mercado: "Mercado", material: "Material", kit: "Kit de aseo" }[cat] || cat;
 }
 
 // ============================================================
@@ -1209,9 +1409,7 @@ function renderNucleoPanel() {
 // PERSONAS SIN RUD (sin damnificado ni núcleo familiar asociado)
 // ============================================================
 function contarEntregasSinRud(personaId, categoria) {
-  return movimientos.filter(
-    (m) => m.tipo === "salida" && m.personaSinRudId === personaId && m.categoria === categoria
-  ).length;
+  return contarEntregas(personaId, categoria);
 }
 
 function coincideBusquedaSinRud(p, filtro) {
@@ -1224,6 +1422,7 @@ function renderSinRud() {
   if (!tbody) return;
   const filtro = (document.getElementById("buscar-sin-rud")?.value || "").trim().toLowerCase();
   const filtrados = personasSinRud.filter((p) => coincideBusquedaSinRud(p, filtro));
+  const visibles = paginar("sinrud", filtrados, "pager-sin-rud", renderSinRud);
 
   if (filtrados.length === 0) {
     tbody.innerHTML = `<tr class="empty-row"><td colspan="7">${
@@ -1232,7 +1431,7 @@ function renderSinRud() {
     return;
   }
 
-  tbody.innerHTML = filtrados.map((p) => `
+  tbody.innerHTML = visibles.map((p) => `
     <tr>
       <td>${escapeHtml(p.nombre)}</td>
       <td>${escapeHtml(p.cedula || "—")}</td>
@@ -1245,22 +1444,26 @@ function renderSinRud() {
   `).join("");
 
   tbody.querySelectorAll("[data-eliminar-sin-rud]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const p = personasSinRud.find((x) => x.id === btn.dataset.eliminarSinRud);
-      if (!p) return;
-      if (confirm(`¿Eliminar a ${p.nombre}? El historial de entregas que ya se le registraron se conserva, pero quedará sin persona asociada.`)) {
-        try {
-          await deleteDoc(doc(db, "personas_sin_rud", p.id));
-          mostrarToast("Registro eliminado.");
-        } catch (err) {
-          mostrarToast("No se pudo eliminar.", true);
-        }
-      }
-    });
+    btn.addEventListener("click", () => eliminarSinRud(btn.dataset.eliminarSinRud));
   });
 }
 
-document.getElementById("buscar-sin-rud").addEventListener("input", renderSinRud);
+async function eliminarSinRud(id) {
+  const p = personasSinRud.find((x) => x.id === id);
+  if (!p) return;
+  if (confirm(`¿Eliminar a ${p.nombre}? El historial de entregas que ya se le registraron se conserva, pero quedará sin persona asociada. Queda una copia en Auditoría.`)) {
+    try {
+      await deleteDoc(doc(db, "personas_sin_rud", p.id));
+      registrarAuditoria("Eliminó persona sin RUD", `${p.nombre} (CC ${p.cedula || "—"})`,
+        { coleccion: "personas_sin_rud", docId: p.id, snapshot: snapshotDe(p) });
+      mostrarToast("Registro eliminado.");
+    } catch (err) {
+      mostrarToast("No se pudo eliminar.", true);
+    }
+  }
+}
+
+document.getElementById("buscar-sin-rud").addEventListener("input", () => { paginasActuales.sinrud = 1; renderSinRud(); });
 
 const formSinRud = document.getElementById("form-sin-rud");
 formSinRud.addEventListener("submit", async (e) => {
@@ -1273,10 +1476,21 @@ formSinRud.addEventListener("submit", async (e) => {
     errorEl.hidden = false;
     return;
   }
+  const cedulaSinRud = document.getElementById("sin-rud-cedula").value.trim();
+  const cNorm = cedulaNormalizada(cedulaSinRud);
+  if (cNorm) {
+    const repetido = damnificados.find((d) => cedulaNormalizada(d.cedula) === cNorm)
+      || familiares.find((f) => cedulaNormalizada(f.numeroDocumento) === cNorm)
+      || personasSinRud.find((x) => cedulaNormalizada(x.cedula) === cNorm);
+    if (repetido) {
+      const donde = damnificados.includes(repetido) ? "damnificado" : (familiares.includes(repetido) ? "integrante de núcleo familiar" : "persona sin RUD");
+      if (!confirm(`Esa cédula ya existe como ${donde}: ${repetido.nombre || repetido.nombreCompleto}.\n\nSi tiene RUD o núcleo familiar, no debería registrarse aquí. ¿Registrarla de todos modos?`)) return;
+    }
+  }
   try {
     await addDoc(collection(db, "personas_sin_rud"), {
       nombre,
-      cedula: document.getElementById("sin-rud-cedula").value.trim(),
+      cedula: cedulaSinRud,
       rud: document.getElementById("sin-rud-rud").value.trim(),
       fechaRegistro: serverTimestamp(),
       registradoPor: auth.currentUser.email,
@@ -1374,6 +1588,7 @@ inputExcelFamiliares.addEventListener("change", async (e) => {
       await batch.commit();
     }
 
+    registrarAuditoria("Importó núcleo familiar", `${registros.length} integrantes (reemplazó ${idsExistentes.length} anteriores)`);
     mostrarToast(`${registros.length} integrantes de núcleo familiar importados correctamente.`);
   } catch (err) {
     console.error(err);
@@ -1446,35 +1661,64 @@ inputExcelInventario.addEventListener("change", async (e) => {
       .map(([cat, n]) => `${etiquetaCategoria(cat)}: ${n}`)
       .join(", ");
 
-    if (!confirm(`Se van a importar ${registros.length} artículos${omitidos ? ` (se omiten ${omitidos} filas sin nombre)` : ""}.\n\n${resumenTexto}\n\nSi un artículo ya existe (mismo nombre y categoría), se actualiza su cantidad en vez de duplicarse. ¿Continuar?`)) {
+    if (!confirm(`Se van a importar ${registros.length} artículos${omitidos ? ` (se omiten ${omitidos} filas sin nombre)` : ""}.\n\n${resumenTexto}\n\nSi un artículo ya existe (mismo nombre y categoría) no se duplica: te pregunto a continuación qué hacer con su cantidad. ¿Continuar?`)) {
       inputExcelInventario.value = "";
       return;
     }
 
+    const existentes = registros.filter((r) => inventario.some(
+      (i) => i.categoria === r.categoria && normalizarTexto(i.nombre) === normalizarTexto(r.nombre)));
+    let modo = "1";
+    if (existentes.length > 0) {
+      modo = (prompt(
+        `${existentes.length} artículo(s) del Excel ya existen en el inventario.\n\n` +
+        `1 = SUMAR la cantidad del Excel al stock actual (queda registrada como una ENTRADA)\n` +
+        `2 = REEMPLAZAR el stock por la cantidad del Excel (queda registrado como un AJUSTE)\n\n` +
+        `Escribe 1 o 2 (Cancelar para abortar):`, "1") || "").trim();
+      if (modo !== "1" && modo !== "2") {
+        mostrarToast("Importación cancelada.");
+        inputExcelInventario.value = "";
+        return;
+      }
+    }
+
     let creados = 0;
     let actualizados = 0;
+    const idsCreados = new Map(); // categoría|nombre -> id, por si el Excel repite un artículo
 
     for (const r of registros) {
+      const clave = `${r.categoria}|${normalizarTexto(r.nombre)}`;
       const existente = inventario.find(
         (i) => i.categoria === r.categoria && normalizarTexto(i.nombre) === normalizarTexto(r.nombre)
       );
-      if (existente) {
-        await updateDoc(doc(db, "inventario", existente.id), {
-          stock: r.stock,
-          unidad: r.unidad || existente.unidad,
-        });
+      const idExistente = existente ? existente.id : idsCreados.get(clave);
+      if (idExistente) {
+        if (modo === "1") {
+          if (r.stock > 0) await moverStock(idExistente, { delta: r.stock, tipo: "entrada", procedencia: "Importación Excel" });
+        } else {
+          await moverStock(idExistente, { reemplazarPor: r.stock, tipo: "ajuste", procedencia: "Reemplazo por importación Excel" });
+        }
+        if (existente && r.unidad && r.unidad !== existente.unidad) {
+          await updateDoc(doc(db, "inventario", existente.id), { unidad: r.unidad });
+        }
         actualizados++;
       } else {
-        await addDoc(collection(db, "inventario"), {
-          categoria: r.categoria,
-          nombre: r.nombre,
-          unidad: r.unidad,
-          stock: r.stock,
-        });
+        const ref = doc(collection(db, "inventario"));
+        const batch = writeBatch(db);
+        batch.set(ref, { categoria: r.categoria, nombre: r.nombre, unidad: r.unidad, stock: r.stock, minimo: 0 });
+        if (r.stock > 0) {
+          batch.set(doc(collection(db, "movimientos")), {
+            tipo: "entrada", categoria: r.categoria, itemId: ref.id, itemNombre: r.nombre, cantidad: r.stock,
+            procedencia: "Importación Excel", fecha: serverTimestamp(), responsable: auth.currentUser.email,
+          });
+        }
+        await batch.commit();
+        idsCreados.set(clave, ref.id);
         creados++;
       }
     }
 
+    registrarAuditoria("Importó inventario", `${creados} nuevos, ${actualizados} existentes (${modo === "1" ? "sumado como entrada" : "reemplazado como ajuste"})`);
     mostrarToast(`Inventario importado: ${creados} artículos nuevos, ${actualizados} actualizados.`);
   } catch (err) {
     console.error(err);
@@ -1512,7 +1756,7 @@ document.getElementById("btn-borrar-entregas").addEventListener("click", async (
     for (const [itemId, cantidad] of devolucionPorItem) {
       const item = inventario.find((i) => i.id === itemId);
       if (!item) continue;
-      await updateDoc(doc(db, "inventario", itemId), { stock: (item.stock || 0) + cantidad });
+      await updateDoc(doc(db, "inventario", itemId), { stock: increment(cantidad) });
     }
 
     const LOTE = 400;
@@ -1522,6 +1766,7 @@ document.getElementById("btn-borrar-entregas").addEventListener("click", async (
       await batch.commit();
     }
 
+    registrarAuditoria("Borró todas las entregas", `${salidas.length} registros; stock devuelto a ${devolucionPorItem.size} artículo(s)`);
     mostrarToast(`Se borraron ${salidas.length} entregas y se devolvió el stock correspondiente.`);
   } catch (err) {
     console.error(err);
@@ -1680,6 +1925,16 @@ inputExcelEntregas.addEventListener("change", async (e) => {
       return;
     }
 
+    const textoFecha = prompt("¿En qué fecha se hicieron realmente estas entregas?\nEscribe AAAA-MM-DD (por ejemplo 2026-08-20).\nDéjalo vacío si quieres usar la fecha de hoy:", "");
+    if (textoFecha === null) { inputExcelEntregas.value = ""; return; }
+    const fechaReal = fechaDesdeInput(textoFecha);
+    if (textoFecha.trim() && !fechaReal) {
+      mostrarToast("Fecha no válida. Usa el formato AAAA-MM-DD.", true);
+      inputExcelEntregas.value = "";
+      return;
+    }
+    const camposFechaImport = fechaReal ? { fechaEntrega: Timestamp.fromDate(fechaReal) } : {};
+
     mostrarToast("Importando entregas, esto puede tardar unos segundos…");
 
     // ---------- Fase 2: crear personas nuevas en "Personas sin RUD" ----------
@@ -1710,7 +1965,7 @@ inputExcelEntregas.addEventListener("change", async (e) => {
     // ---------- Fase 4: descontar el stock de cada artículo (una sola vez por artículo) ----------
     for (const [clave, cantidadTotal] of totalPorItem) {
       const item = mapaItems.get(clave);
-      await updateDoc(doc(db, "inventario", item.id), { stock: (item.stock || 0) - cantidadTotal });
+      await updateDoc(doc(db, "inventario", item.id), { stock: increment(-cantidadTotal) });
     }
 
     // ---------- Fase 5: crear los registros de entrega (movimientos) ----------
@@ -1742,6 +1997,7 @@ inputExcelEntregas.addEventListener("change", async (e) => {
           entregadoNombre: p.entregadoNombre,
           entregadoDocumento: p.entregadoDocumento,
           entregadoParentesco: p.entregadoParentesco,
+          ...camposFechaImport,
           fecha: serverTimestamp(),
           responsable: auth.currentUser.email,
         });
@@ -1749,6 +2005,7 @@ inputExcelEntregas.addEventListener("change", async (e) => {
       await batch.commit();
     }
 
+    registrarAuditoria("Importó entregas", `${entregasPlan.length} entregas, ${personasSinRudNuevasPlan.size} personas sin RUD nuevas, ${itemsNuevosPlan.size} artículos nuevos${fechaReal ? `, fecha ${textoFecha.trim()}` : ""}`);
     mostrarToast(`Listo: ${personasSinRudNuevasPlan.size} personas nuevas sin RUD, ${itemsNuevosPlan.size} artículos nuevos, ${entregasPlan.length} entregas registradas.`);
   } catch (err) {
     console.error(err);
@@ -1765,12 +2022,9 @@ let chartViviendas = null;
 let chartEntregas = null;
 let chartInventario = null;
 
-function num(v) {
-  const n = Number(v);
-  return Number.isFinite(n) ? n : 0;
-}
+const renderDashboard = debounce(renderDashboardAhora, 200); // evita redibujar los gráficos en cada cambio
 
-function renderDashboard() {
+function renderDashboardAhora() {
   const cont = document.getElementById("resumen-familias");
   if (!cont) return; // el panel puede no existir todavía en el DOM en el primer render
 
@@ -1805,6 +2059,8 @@ function renderDashboard() {
   document.getElementById("op-entregas-material").textContent = entregasMaterial.toLocaleString("es-CO");
   document.getElementById("op-entregas-kit").textContent = entregasKit.toLocaleString("es-CO");
   document.getElementById("op-agotados").textContent = agotados.toLocaleString("es-CO");
+  const bajos = inventario.filter((i) => (i.stock || 0) > 0 && i.minimo > 0 && i.stock <= i.minimo).length;
+  document.getElementById("op-bajos").textContent = bajos.toLocaleString("es-CO");
 
   // ---------- Disponible por categoría (stock actual menos lo entregado) ----------
   const stockMercado = inventario.filter((i) => i.categoria === "mercado").reduce((acc, i) => acc + num(i.stock), 0);
@@ -1942,6 +2198,7 @@ inputExcelResumen.addEventListener("change", async (e) => {
       actualizadoPor: auth.currentUser.email,
     });
 
+    registrarAuditoria("Importó resumen general", JSON.stringify(totales));
     mostrarToast("Resumen general actualizado.");
   } catch (err) {
     console.error(err);
@@ -1995,29 +2252,6 @@ const CAMPOS_TEXTO = ["nombre", "cedula", "telefono", "vereda", "direccion", "ru
 const CAMPOS_NUMERO = ["habitantes", "adultos", "menores"];
 const CAMPOS_SINO = ["viviendaAveriadaTecho", "viviendaAveriadaPared", "viviendaAveriadaPisos", "formatoDesalojoFirmado", "desalojados", "viviendaAfectadaEstructural", "viviendaColapsada", "edificacionAveriada", "edificacionAfectadaEstructural", "edificacionColapsada", "infraestructuraVialAfectada"];
 
-function normalizarTexto(s) {
-  return String(s ?? "")
-    .normalize("NFD").replace(/[\u0300-\u036f]/g, "") // quita acentos, sin importar cómo estén codificados
-    .replace(/_/g, " ")
-    .trim()
-    .toLowerCase();
-}
-
-function buscarColumna(fila, opciones) {
-  const claves = Object.keys(fila);
-  const opcionesNormalizadas = opciones.map(normalizarTexto);
-  for (let i = 0; i < opcionesNormalizadas.length; i++) {
-    const encontrada = claves.find((k) => normalizarTexto(k) === opcionesNormalizadas[i]);
-    if (encontrada) return fila[encontrada];
-  }
-  return "";
-}
-
-function esAfirmativo(valor) {
-  const v = String(valor ?? "").trim().toLowerCase();
-  return ["si", "sí", "x", "1", "true", "verdadero"].includes(v);
-}
-
 inputExcel.addEventListener("change", async (e) => {
   const file = e.target.files[0];
   if (!file) return;
@@ -2055,15 +2289,37 @@ inputExcel.addEventListener("change", async (e) => {
       return;
     }
 
-    if (!confirm(`Se van a importar ${registros.length} damnificados${omitidos ? ` (se omiten ${omitidos} filas sin nombre o cédula)` : ""}. ¿Continuar?`)) {
+    // Se omiten las filas cuya cédula o RUD ya existe (en la app o repetida dentro del mismo archivo).
+    const cedulasVistas = new Set(damnificados.map((d) => cedulaNormalizada(d.cedula)).filter(Boolean));
+    const rudsVistos = new Set(damnificados.map((d) => numeroRud(d.rud)).filter((n) => n !== null));
+    const nuevos = [];
+    const duplicados = [];
+    registros.forEach((r) => {
+      const c = cedulaNormalizada(r.cedula);
+      const ru = numeroRud(r.rud);
+      if ((c && cedulasVistas.has(c)) || (ru !== null && rudsVistos.has(ru))) { duplicados.push(r); return; }
+      if (c) cedulasVistas.add(c);
+      if (ru !== null) rudsVistos.add(ru);
+      nuevos.push(r);
+    });
+
+    if (nuevos.length === 0) {
+      mostrarToast(`Las ${registros.length} filas ya existen (cédula o RUD repetidos). No se importó nada.`, true);
+      return;
+    }
+    const listaDup = duplicados.slice(0, 8).map((r) => `• ${r.nombre} (CC ${r.cedula}, RUD ${r.rud || "—"})`).join("\n");
+    if (!confirm(
+      `Se van a importar ${nuevos.length} damnificados nuevos${omitidos ? ` (${omitidos} filas sin nombre o cédula se omiten)` : ""}.\n` +
+      (duplicados.length ? `\nSe OMITEN ${duplicados.length} por cédula o RUD ya existente:\n${listaDup}${duplicados.length > 8 ? `\n… y ${duplicados.length - 8} más.` : ""}\n` : "") +
+      `\n¿Continuar?`)) {
       inputExcel.value = "";
       return;
     }
 
     const LOTE = 400; // Firestore permite máximo 500 operaciones por lote
-    for (let i = 0; i < registros.length; i += LOTE) {
+    for (let i = 0; i < nuevos.length; i += LOTE) {
       const batch = writeBatch(db);
-      registros.slice(i, i + LOTE).forEach((r) => {
+      nuevos.slice(i, i + LOTE).forEach((r) => {
         const ref = doc(collection(db, "damnificados"));
         batch.set(ref, {
           ...r,
@@ -2074,7 +2330,8 @@ inputExcel.addEventListener("change", async (e) => {
       await batch.commit();
     }
 
-    mostrarToast(`${registros.length} damnificados importados correctamente.`);
+    registrarAuditoria("Importó damnificados", `${nuevos.length} nuevos, ${duplicados.length} omitidos por duplicado`);
+    mostrarToast(`${nuevos.length} damnificados importados${duplicados.length ? `, ${duplicados.length} omitidos por duplicados` : ""}.`);
   } catch (err) {
     console.error(err);
     mostrarToast("No se pudo leer el archivo. Verifica que sea un Excel o CSV válido.", true);
@@ -2083,186 +2340,103 @@ inputExcel.addEventListener("change", async (e) => {
   }
 });
 
-// ============================================================
-// INFORMES (EXPORTAR EXCEL Y PDF)
-// ============================================================
-const btnExportarExcel = document.getElementById("btn-exportar-excel");
-const btnExportarPdf = document.getElementById("btn-exportar-pdf");
-const informeEstado = document.getElementById("informe-estado");
 
-function nombreArchivoConFecha(base, ext) {
-  const fecha = new Date().toISOString().slice(0, 10);
-  return `${base}-${fecha}.${ext}`;
+// ============================================================
+// DUPLICADOS (panel solo para admin)
+// ============================================================
+function renderDuplicadosSiActivo() {
+  if (document.getElementById("panel-duplicados")?.classList.contains("is-active")) renderDuplicados();
 }
 
-function filasIndicadores() {
-  const filas = [
-    ["Damnificados registrados", damnificados.length],
-    ["Habitantes (suma registrada)", damnificados.reduce((acc, d) => acc + (Number(d.habitantes) || 0), 0)],
-    ["Integrantes de núcleo familiar", familiares.length],
-    ["Entregas de mercado", movimientos.filter((m) => m.tipo === "salida" && m.categoria === "mercado").length],
-    ["Entregas de materiales", movimientos.filter((m) => m.tipo === "salida" && m.categoria === "material").length],
-    ["Entregas de kits de aseo", movimientos.filter((m) => m.tipo === "salida" && m.categoria === "kit").length],
-    ["Artículos agotados", inventario.filter((i) => (i.stock || 0) <= 0).length],
-  ];
-  if (resumen) {
-    filas.push(
-      ["Familias (resumen importado)", resumen.familias || 0],
-      ["Personas (resumen importado)", resumen.personas || 0],
-      ["Viviendas habitables (resumen importado)", resumen.viviendasHabitables || 0],
-      ["Viviendas no habitables (resumen importado)", resumen.viviendasNoHabitables || 0],
-      ["Viviendas destruidas (resumen importado)", resumen.viviendasDestruidas || 0],
-      ["Viviendas averiadas (resumen importado)", resumen.viviendasAveriadas || 0]
-    );
+function renderDuplicados() {
+  const cont = document.getElementById("duplicados-resultado");
+  if (!cont || rolActual !== "admin") return;
+  const grupos = [];
+
+  const agrupar = (lista, clave) => {
+    const m = new Map();
+    lista.forEach((d) => { const k = clave(d); if (k !== "" && k !== null) m.set(k, [...(m.get(k) || []), d]); });
+    return [...m.entries()].filter(([, v]) => v.length > 1);
+  };
+  const itemDam = (d) => ({ etiqueta: `Damnificado: ${d.nombre} — CC ${d.cedula}, RUD ${d.rud}`, tipo: "dam", id: d.id });
+  const itemSin = (p) => ({ etiqueta: `Sin RUD: ${p.nombre} — CC ${p.cedula || "—"}`, tipo: "sin", id: p.id });
+
+  agrupar(damnificados, (d) => cedulaNormalizada(d.cedula))
+    .forEach(([k, v]) => grupos.push({ titulo: `Cédula repetida entre damnificados: ${k}`, items: v.map(itemDam) }));
+  agrupar(damnificados, (d) => numeroRud(d.rud))
+    .forEach(([k, v]) => grupos.push({ titulo: `RUD repetido entre damnificados: ${k}`, items: v.map(itemDam) }));
+  agrupar(personasSinRud, (p) => cedulaNormalizada(p.cedula))
+    .forEach(([k, v]) => grupos.push({ titulo: `Cédula repetida en Personas sin RUD: ${k}`, items: v.map(itemSin) }));
+
+  const damPorCed = new Map(damnificados.map((d) => [cedulaNormalizada(d.cedula), d]));
+  personasSinRud.forEach((p) => {
+    const d = damPorCed.get(cedulaNormalizada(p.cedula));
+    if (cedulaNormalizada(p.cedula) && d) {
+      grupos.push({ titulo: `Está como "Sin RUD" pero ya es damnificado: ${p.cedula}`, items: [itemSin(p), itemDam(d)] });
+    }
+  });
+  familiares.forEach((f) => {
+    const c = cedulaNormalizada(f.numeroDocumento);
+    const d = c && damPorCed.get(c);
+    if (d && numeroRud(d.rud) !== f.formularioNum) {
+      grupos.push({ titulo: `Integrante del formulario ${f.formulario} con la cédula de otro damnificado: ${c}`,
+        items: [{ etiqueta: `Núcleo: ${f.nombreCompleto} (formulario ${f.formulario})`, tipo: "fam", id: f.id }, itemDam(d)] });
+    }
+  });
+
+  if (grupos.length === 0) {
+    cont.innerHTML = `<p class="empty-state">No se encontraron cédulas ni RUD repetidos. 🎉</p>`;
+    return;
   }
-  return filas;
+  cont.innerHTML = `<p class="panel-hint">${grupos.length} posible(s) duplicado(s) encontrados.</p>` + grupos.map((g) => `
+    <div class="dup-grupo">
+      <h4>${escapeHtml(g.titulo)}</h4>
+      <ul>${g.items.map((it) => `<li>${escapeHtml(it.etiqueta)}
+        ${it.tipo === "dam" ? `<button class="btn btn-ghost btn-small" data-dup-editar="${it.id}">Abrir / editar</button>` : ""}
+        ${it.tipo === "sin" ? `<button class="btn btn-ghost btn-small" data-dup-eliminar-sin="${it.id}">Eliminar</button>` : ""}
+      </li>`).join("")}</ul>
+    </div>`).join("");
+  cont.querySelectorAll("[data-dup-editar]").forEach((b) => b.addEventListener("click", () => abrirEdicionDamnificado(b.dataset.dupEditar)));
+  cont.querySelectorAll("[data-dup-eliminar-sin]").forEach((b) => b.addEventListener("click", () => eliminarSinRud(b.dataset.dupEliminarSin)));
 }
 
-btnExportarExcel.addEventListener("click", () => {
-  informeEstado.textContent = "Generando Excel…";
-  try {
-    const libro = XLSX.utils.book_new();
+// ============================================================
+// ESCÁNER DE CÉDULA (experimental)
+// ============================================================
+function conectarEscaner(botonId, inputId) {
+  const btn = document.getElementById(botonId);
+  const input = document.getElementById(inputId);
+  if (!btn || !input) return;
+  btn.addEventListener("click", () => abrirEscaner((numero) => {
+    input.value = numero;
+    input.dispatchEvent(new Event("input"));
+  }));
+}
+conectarEscaner("btn-escanear-salida", "salida-buscar-damnificado");
+conectarEscaner("btn-escanear-damnificado", "buscar-damnificado");
+conectarEscaner("btn-escanear-reporte", "buscar-reporte");
 
-    XLSX.utils.book_append_sheet(
-      libro,
-      XLSX.utils.aoa_to_sheet([["Indicador", "Valor"], ...filasIndicadores()]),
-      "Resumen"
-    );
+// ============================================================
+// SIN CONEXIÓN + APP INSTALABLE (PWA)
+// ============================================================
+function actualizarBannerConexion() {
+  document.getElementById("banner-offline").hidden = navigator.onLine;
+}
+window.addEventListener("online", actualizarBannerConexion);
+window.addEventListener("offline", actualizarBannerConexion);
+actualizarBannerConexion();
 
-    const filasDamnificados = damnificados.map((d) => ({
-      Nombre: d.nombre || "", Cedula: d.cedula || "", RUD: d.rud || "", Telefono: d.telefono || "",
-      Vereda: d.vereda || "", Direccion: d.direccion || "", "Categoria RUFE": d.categoriaRufe || "",
-      "Formato Ingenieros": d.formatoIngenieros || "", "Tipo de Bien": d.tipoBien || "",
-      "Tenencia Vivienda": d.tenenciaVivienda || "", Habitantes: d.habitantes || 0, Adultos: d.adultos || 0,
-      Menores: d.menores || 0, Edad: d.edad || "", "Enfermedades de Base": d.enfermedadesBase || "",
-      "Afectacion en Servicios": d.afectacionServicios || "",
-      "Vivienda Averiada Techo": d.viviendaAveriadaTecho ? "Si" : "No",
-      "Vivienda Averiada Pared": d.viviendaAveriadaPared ? "Si" : "No",
-      "Vivienda Averiada Pisos": d.viviendaAveriadaPisos ? "Si" : "No",
-      "Vivienda Afectada Estructuralmente": d.viviendaAfectadaEstructural ? "Si" : "No",
-      "Vivienda Colapsada": d.viviendaColapsada ? "Si" : "No",
-      "Formato Desalojo Firmado": d.formatoDesalojoFirmado ? "Si" : "No",
-      Desalojados: d.desalojados ? "Si" : "No",
-      "Edificacion Averiada": d.edificacionAveriada ? "Si" : "No",
-      "Edificacion Afectada Estructuralmente": d.edificacionAfectadaEstructural ? "Si" : "No",
-      "Edificacion Colapsada": d.edificacionColapsada ? "Si" : "No",
-      "Infraestructura Vial Afectada": d.infraestructuraVialAfectada ? "Si" : "No",
-      "Mercados Entregados": contarEntregas(d.id, "mercado"),
-      "Materiales Entregados": contarEntregas(d.id, "material"),
-      "Kits de Aseo Entregados": contarEntregas(d.id, "kit"),
-    }));
-    XLSX.utils.book_append_sheet(libro, XLSX.utils.json_to_sheet(filasDamnificados), "Damnificados");
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.register("sw.js").catch((err) => console.warn("Service worker no registrado:", err));
+}
 
-    const filasInventario = inventario.map((i) => ({
-      Categoria: etiquetaCategoria(i.categoria), Articulo: i.nombre || "", Unidad: i.unidad || "", Stock: i.stock || 0,
-    }));
-    XLSX.utils.book_append_sheet(libro, XLSX.utils.json_to_sheet(filasInventario), "Inventario");
-
-    const filasMovimientos = movimientos.map((m) => {
-      const hogar = damnificados.find((d) => d.id === m.damnificadoId);
-      return {
-        Fecha: m.fecha && m.fecha.seconds ? formatearFecha(m.fecha) : "",
-        Tipo: m.tipo === "entrada" ? "Entrada" : "Salida",
-        Categoria: etiquetaCategoria(m.categoria),
-        Articulo: m.itemNombre || "", Cantidad: m.cantidad || 0,
-        "Entregado a": m.tipo === "salida" ? (m.entregadoNombre || m.damnificadoNombre || m.personaSinRudNombre || "") : "",
-        Parentesco: m.tipo === "salida" ? (m.entregadoParentesco || "") : "",
-        "RUD del hogar": hogar ? hogar.rud : (m.personaSinRudId ? "SIN RUD" : ""),
-        Responsable: m.responsable || "",
-      };
-    });
-    XLSX.utils.book_append_sheet(libro, XLSX.utils.json_to_sheet(filasMovimientos), "Movimientos");
-
-    const filasFamiliares = familiares.map((f) => ({
-      Formulario: f.formulario || "", "Nombre completo": f.nombreCompleto || "", Parentesco: f.parentesco || "",
-      "Tipo Documento": f.tipoDocumento || "", "Numero Documento": f.numeroDocumento || "",
-    }));
-    XLSX.utils.book_append_sheet(libro, XLSX.utils.json_to_sheet(filasFamiliares), "Nucleo familiar");
-
-    XLSX.writeFile(libro, nombreArchivoConFecha("informe-sismo-10-agosto", "xlsx"));
-    informeEstado.textContent = "Excel descargado.";
-  } catch (err) {
-    console.error(err);
-    informeEstado.textContent = "No se pudo generar el Excel.";
-  }
-});
-
-btnExportarPdf.addEventListener("click", () => {
-  informeEstado.textContent = "Generando PDF…";
-  try {
-    const { jsPDF } = window.jspdf;
-    const pdf = new jsPDF({ orientation: "landscape", unit: "pt" });
-    const colorEncabezado = [31, 75, 74];
-    let y = 40;
-
-    pdf.setFontSize(16);
-    pdf.text("Informe de Respuesta a Emergencia — Sismo 10 de agosto", 40, y);
-    y += 18;
-    pdf.setFontSize(9);
-    pdf.text(`Generado: ${new Date().toLocaleString("es-CO")} · por ${auth.currentUser?.email || "—"}`, 40, y);
-    y += 20;
-
-    pdf.autoTable({
-      startY: y,
-      head: [["Indicador", "Valor"]],
-      body: filasIndicadores().map(([a, b]) => [a, String(b)]),
-      theme: "grid", styles: { fontSize: 9 }, headStyles: { fillColor: colorEncabezado },
-    });
-    y = pdf.lastAutoTable.finalY + 22;
-
-    pdf.setFontSize(13);
-    pdf.text("Damnificados", 40, y);
-    pdf.autoTable({
-      startY: y + 6,
-      head: [["Nombre", "Cédula", "RUD", "Vereda", "Teléfono", "Habitantes", "Vivienda colapsada", "Mercados", "Materiales", "Kits"]],
-      body: damnificados.map((d) => [
-        d.nombre || "", d.cedula || "", d.rud || "", d.vereda || "", d.telefono || "",
-        d.habitantes || 0, d.viviendaColapsada ? "Sí" : "No",
-        contarEntregas(d.id, "mercado"), contarEntregas(d.id, "material"), contarEntregas(d.id, "kit"),
-      ]),
-      theme: "grid", styles: { fontSize: 8 }, headStyles: { fillColor: colorEncabezado },
-    });
-    y = pdf.lastAutoTable.finalY + 22;
-
-    pdf.setFontSize(13);
-    pdf.text("Inventario", 40, y);
-    pdf.autoTable({
-      startY: y + 6,
-      head: [["Categoría", "Artículo", "Unidad", "Stock"]],
-      body: inventario.map((i) => [etiquetaCategoria(i.categoria), i.nombre || "", i.unidad || "", i.stock || 0]),
-      theme: "grid", styles: { fontSize: 9 }, headStyles: { fillColor: colorEncabezado },
-    });
-    y = pdf.lastAutoTable.finalY + 22;
-
-    pdf.setFontSize(13);
-    pdf.text("Entradas y salidas", 40, y);
-    pdf.autoTable({
-      startY: y + 6,
-      head: [["Fecha", "Tipo", "Categoría", "Artículo", "Cantidad", "Entregado a", "Responsable"]],
-      body: movimientos.map((m) => [
-        formatearFecha(m.fecha), m.tipo === "entrada" ? "Entrada" : "Salida", etiquetaCategoria(m.categoria),
-        m.itemNombre || "", m.cantidad || 0, m.tipo === "salida" ? formatEntregadoA(m) : "—", m.responsable || "",
-      ]),
-      theme: "grid", styles: { fontSize: 8 }, headStyles: { fillColor: colorEncabezado },
-    });
-    y = pdf.lastAutoTable.finalY + 22;
-
-    pdf.setFontSize(13);
-    pdf.text("Núcleo familiar", 40, y);
-    pdf.autoTable({
-      startY: y + 6,
-      head: [["Formulario", "Nombre completo", "Parentesco", "Documento"]],
-      body: familiares.map((f) => [
-        f.formulario || "", f.nombreCompleto || "", f.parentesco || "",
-        `${f.tipoDocumento || ""} ${f.numeroDocumento || ""}`.trim(),
-      ]),
-      theme: "grid", styles: { fontSize: 8 }, headStyles: { fillColor: colorEncabezado },
-    });
-
-    pdf.save(nombreArchivoConFecha("informe-sismo-10-agosto", "pdf"));
-    informeEstado.textContent = "PDF descargado.";
-  } catch (err) {
-    console.error(err);
-    informeEstado.textContent = "No se pudo generar el PDF.";
-  }
+// ============================================================
+// MÓDULOS ADICIONALES
+// ============================================================
+const esAdmin = () => rolActual === "admin";
+initAuditoria({ mostrarToast, esAdmin });
+initUsuarios({ mostrarToast, esAdmin });
+initInformes({
+  estado: () => ({ damnificados, inventario, movimientos, familiares, resumen }),
+  contarEntregas, formatEntregadoA, esAdmin,
 });

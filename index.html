@@ -8,9 +8,14 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Public+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="css/styles.css" />
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+<link rel="icon" type="image/png" href="img/icon-192.png" />
+<link rel="apple-touch-icon" href="img/icon-192.png" />
+<link rel="manifest" href="manifest.webmanifest" />
+<meta name="theme-color" content="#1F4B4A" />
 </head>
 <body>
+
+  <div id="banner-offline" class="banner-offline" hidden>Sin conexión: puedes consultar lo ya cargado. Registrar entregas y entradas requiere internet.</div>
 
   <!-- ===================== PANTALLA DE INGRESO ===================== -->
   <section id="login-screen" class="login-screen">
@@ -35,9 +40,21 @@
     </div>
   </section>
 
+  <!-- ===================== USUARIO SIN ROL ===================== -->
+  <section id="sin-rol-screen" class="login-screen" hidden>
+    <div class="login-card">
+      <img src="img/logo-alcaldia.png" alt="Alcaldía de San José" class="login-logo" />
+      <h1 class="login-title">Tu usuario aún no tiene permisos</h1>
+      <p class="login-sub">Entraste como <strong id="sin-rol-email">—</strong>, pero el administrador todavía no te asignó un rol (administrador, inventario o consulta), así que no puedes ver datos.</p>
+      <p class="login-footnote">Envíale al administrador este identificador para que te habilite: <code id="sin-rol-uid">—</code></p>
+      <button id="sin-rol-salir" class="btn btn-ghost btn-block">Salir</button>
+    </div>
+  </section>
+
   <!-- ===================== APP PRINCIPAL ===================== -->
   <div id="app-shell" class="app-shell" hidden>
 
+    <button id="menu-toggle" class="menu-toggle" type="button" aria-label="Abrir menú">☰ Menú</button>
     <aside class="sidebar">
       <div class="sidebar-top">
         <img src="img/logo-alcaldia.png" alt="Alcaldía de San José" class="sidebar-logo" />
@@ -53,6 +70,9 @@
         <button class="nav-item" data-panel="panel-nucleo">Núcleo familiar</button>
         <button class="nav-item" data-panel="panel-sin-rud">Personas sin RUD</button>
         <button class="nav-item" data-panel="panel-informes">Informes</button>
+        <button class="nav-item" data-panel="panel-duplicados" data-solo-admin hidden>Duplicados</button>
+        <button class="nav-item" data-panel="panel-auditoria" data-solo-admin hidden>Auditoría</button>
+        <button class="nav-item" data-panel="panel-usuarios" data-solo-admin hidden>Usuarios y roles</button>
       </nav>
       <div class="sidebar-bottom">
         <p class="session-user">Sesión: <span id="session-email">—</span></p>
@@ -131,6 +151,7 @@
           <div class="count-card"><div class="n" id="op-entregas-material">—</div><div class="label">Entregas de materiales</div></div>
           <div class="count-card"><div class="n" id="op-entregas-kit">—</div><div class="label">Entregas de kits de aseo</div></div>
           <div class="count-card"><div class="n" id="op-agotados">—</div><div class="label">Artículos agotados</div></div>
+          <div class="count-card"><div class="n" id="op-bajos">—</div><div class="label">Artículos bajo el mínimo</div></div>
         </div>
       </section>
 
@@ -148,7 +169,10 @@
           <input type="file" id="input-excel" accept=".xlsx,.xls,.csv" hidden />
         </header>
 
-        <input type="search" id="buscar-damnificado" class="search-input" placeholder="Buscar por nombre, cédula o RUD…" />
+        <div class="search-row">
+          <input type="search" id="buscar-damnificado" class="search-input" placeholder="Buscar por nombre, cédula o RUD…" />
+          <button type="button" class="btn btn-ghost" id="btn-escanear-damnificado">Escanear cédula</button>
+        </div>
 
         <div class="table-wrap">
           <table class="data-table">
@@ -169,6 +193,7 @@
             </tbody>
           </table>
         </div>
+        <div id="pager-damnificados" class="pager"></div>
       </section>
 
       <!-- ---------- INVENTARIO ---------- -->
@@ -179,7 +204,7 @@
             <p class="panel-hint">Existencias actuales de mercados, materiales y kits de aseo.</p>
           </div>
           <div class="header-actions">
-            <button class="btn btn-secondary" id="btn-recalcular-stock">Recalcular stock según entregas</button>
+            <button class="btn btn-secondary" id="btn-recalcular-stock">Conciliar stock con el historial</button>
             <button class="btn btn-secondary" id="btn-importar-inventario">Importar inventario (Excel)</button>
             <button class="btn btn-primary" id="btn-agregar-item" data-open-modal="modal-item">Agregar artículo</button>
           </div>
@@ -254,6 +279,7 @@
             </tbody>
           </table>
         </div>
+        <div id="pager-movimientos" class="pager"></div>
       </section>
 
       <!-- ---------- REPORTES ---------- -->
@@ -265,7 +291,10 @@
           </div>
         </header>
 
-        <input type="search" id="buscar-reporte" class="search-input" placeholder="Buscar por nombre, cédula o RUD…" />
+        <div class="search-row">
+          <input type="search" id="buscar-reporte" class="search-input" placeholder="Buscar por nombre, cédula o RUD…" />
+          <button type="button" class="btn btn-ghost" id="btn-escanear-reporte">Escanear cédula</button>
+        </div>
 
         <div id="reporte-resultado" class="reporte-resultado">
           <p class="empty-state">Escribe un nombre, cédula o RUD para ver su historial de entregas.</p>
@@ -322,6 +351,7 @@
             </tbody>
           </table>
         </div>
+        <div id="pager-sin-rud" class="pager"></div>
       </section>
 
       <!-- ---------- INFORMES ---------- -->
@@ -336,12 +366,72 @@
         <div class="informes-botones">
           <button class="btn btn-primary" id="btn-exportar-excel">Descargar Excel completo</button>
           <button class="btn btn-secondary" id="btn-exportar-pdf">Descargar informe en PDF</button>
+          <button class="btn btn-ghost" id="btn-respaldo-json" data-solo-admin hidden>Respaldo completo (JSON)</button>
         </div>
         <p class="panel-hint" id="informe-estado"></p>
 
         <div class="informes-detalle">
           <p><strong>El Excel</strong> incluye una hoja por cada tipo de dato: Resumen, Damnificados (todos los campos), Inventario, Movimientos y Núcleo familiar.</p>
           <p><strong>El PDF</strong> trae un informe leíble con las mismas secciones, en tablas organizadas, listo para imprimir o compartir.</p>
+          <p><strong>El respaldo JSON</strong> (solo administrador) guarda todas las colecciones tal cual están en la base de datos. Descárgalo periódicamente y guárdalo en un lugar seguro: contiene datos personales.</p>
+        </div>
+      </section>
+
+      <!-- ---------- DUPLICADOS ---------- -->
+      <section id="panel-duplicados" class="panel">
+        <header class="panel-header">
+          <div>
+            <h2>Duplicados</h2>
+            <p class="panel-hint">Cédulas o RUD repetidos, y personas registradas en más de un lugar. Se actualiza en vivo.</p>
+          </div>
+        </header>
+        <div id="duplicados-resultado" class="reporte-resultado"><p class="empty-state">Cargando…</p></div>
+      </section>
+
+      <!-- ---------- AUDITORÍA ---------- -->
+      <section id="panel-auditoria" class="panel">
+        <header class="panel-header">
+          <div>
+            <h2>Auditoría</h2>
+            <p class="panel-hint">Quién hizo qué y cuándo (últimos 300 eventos). Lo eliminado puede restaurarse desde aquí.</p>
+          </div>
+          <div class="header-actions"><button class="btn btn-secondary" id="btn-refrescar-auditoria">Actualizar</button></div>
+        </header>
+        <input type="search" id="buscar-auditoria" class="search-input" placeholder="Filtrar por usuario, acción o detalle…" />
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead><tr><th>Fecha</th><th>Usuario</th><th>Acción</th><th>Detalle</th><th></th></tr></thead>
+            <tbody id="tabla-auditoria"><tr class="empty-row"><td colspan="5">Abre este panel para cargar.</td></tr></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- ---------- USUARIOS Y ROLES ---------- -->
+      <section id="panel-usuarios" class="panel">
+        <header class="panel-header">
+          <div>
+            <h2>Usuarios y roles</h2>
+            <p class="panel-hint">Crea cuentas y asigna qué puede hacer cada persona. Sin rol, nadie ve datos.</p>
+          </div>
+        </header>
+        <form id="form-usuario" class="inline-form">
+          <label>Correo <input type="email" id="usuario-email" required /></label>
+          <label>Contraseña inicial <input type="text" id="usuario-clave" minlength="6" required autocomplete="off" /></label>
+          <label>Rol
+            <select id="usuario-rol">
+              <option value="consulta">Solo consulta</option>
+              <option value="inventario">Inventario (entradas y entregas)</option>
+              <option value="admin">Administrador</option>
+            </select>
+          </label>
+          <button type="submit" class="btn btn-primary">Crear usuario</button>
+          <p class="form-error" hidden></p>
+        </form>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead><tr><th>Usuario</th><th>Rol</th><th>Creado</th><th></th></tr></thead>
+            <tbody id="tabla-usuarios"><tr class="empty-row"><td colspan="4">Cargando…</td></tr></tbody>
+          </table>
         </div>
       </section>
 
@@ -429,6 +519,7 @@
         </label>
         <label>Nombre del artículo <input type="text" id="item-nombre" required /></label>
         <label>Unidad de medida <input type="text" id="item-unidad" placeholder="kg, caja, unidad…" required /></label>
+        <label>Stock mínimo (avisa cuando baje de aquí; 0 = sin aviso) <input type="number" min="0" step="any" id="item-minimo" value="0" /></label>
         <label id="item-stock-label">Stock inicial <input type="number" min="0" step="any" id="item-stock" value="0" required /></label>
         <div class="modal-actions">
           <button type="button" class="btn btn-ghost" data-close-modal>Cancelar</button>
@@ -455,6 +546,7 @@
         </label>
         <label>Cantidad <input type="number" min="0.01" step="any" id="entrada-cantidad" required /></label>
         <label>Donante / procedencia (opcional) <input type="text" id="entrada-procedencia" /></label>
+        <label>Fecha real de la entrada (opcional, vacío = hoy) <input type="date" id="entrada-fecha" /></label>
         <div class="modal-actions">
           <button type="button" class="btn btn-ghost" data-close-modal>Cancelar</button>
           <button type="submit" class="btn btn-primary">Guardar entrada</button>
@@ -471,6 +563,7 @@
         <label>Persona que recibe
           <input type="text" id="salida-buscar-damnificado" placeholder="Buscar por nombre o cédula (damnificado o cualquier integrante de su núcleo familiar)…" autocomplete="off" />
         </label>
+        <button type="button" class="btn btn-ghost btn-small" id="btn-escanear-salida">Escanear cédula con la cámara</button>
         <div id="salida-damnificado-resultados" class="autocomplete-results"></div>
         <input type="hidden" id="salida-damnificado-id" required />
         <input type="hidden" id="salida-tipo-beneficiario" />
@@ -479,6 +572,8 @@
         <input type="hidden" id="salida-entregado-documento" />
         <input type="hidden" id="salida-entregado-parentesco" />
         <p id="salida-damnificado-elegido" class="chosen-note" hidden></p>
+
+        <label>Fecha real de la entrega (opcional, vacío = hoy) <input type="date" id="salida-fecha" /></label>
 
         <h4 class="modal-section">Agregar artículo a la entrega</h4>
         <label>Categoría
