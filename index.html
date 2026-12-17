@@ -163,10 +163,13 @@
             <p class="panel-hint"><span class="live-dot"></span>Se actualiza en vivo para todos los que estén conectados.</p>
           </div>
           <div class="header-actions">
+            <button class="btn btn-secondary" id="btn-importar-consolidado" data-solo-admin hidden>Importar base consolidada</button>
+            <button class="btn btn-ghost btn-peligro" id="btn-reiniciar" data-solo-admin hidden>Reiniciar datos</button>
             <button class="btn btn-secondary" id="btn-importar-excel">Importar Excel</button>
             <button class="btn btn-primary" id="btn-registrar-damnificado" data-open-modal="modal-damnificado">Registrar damnificado</button>
           </div>
           <input type="file" id="input-excel" accept=".xlsx,.xls,.csv" hidden />
+          <input type="file" id="input-excel-consolidado" accept=".xlsx,.xls" hidden />
         </header>
 
         <div class="search-row">
@@ -463,6 +466,17 @@
             <option value="">Sin especificar</option>
             <option value="Propia">Propia</option>
             <option value="Arrendada">Arrendada</option>
+            <option value="Ocupante">Ocupante</option>
+            <option value="No informa">No informa</option>
+          </select>
+        </label>
+        <label>Estado de la vivienda
+          <select id="damnificado-estado">
+            <option value="">Sin especificar</option>
+            <option value="Habitable">Habitable</option>
+            <option value="Averiada">Averiada</option>
+            <option value="No habitable">No habitable</option>
+            <option value="Destruida">Destruida</option>
             <option value="No informa">No informa</option>
           </select>
         </label>
@@ -490,6 +504,9 @@
           <label class="checkbox-label"><input type="checkbox" id="damnificado-via-afectada" /> Infraestructura vial afectada</label>
         </div>
         <label>Otra afectación de vivienda (describir) <input type="text" id="damnificado-vivienda-otro" /></label>
+
+        <h4 class="modal-section">Ayudas registradas en el Excel (solo lectura)</h4>
+        <div id="damnificado-ayudas"><p class="empty-state">—</p></div>
 
         <h4 class="modal-section">Núcleo familiar (importado)</h4>
         <div id="damnificado-nucleo-familiar">

@@ -364,3 +364,5 @@ button, input, select { font-family: inherit; font-size: inherit; }
 @media print { .sidebar, .menu-toggle, .header-actions, .banner-offline { display: none !important; } }
 .sidebar .btn-ghost { color: #fff; border-color: rgba(255,255,255,0.4); }
 .sidebar .btn-ghost:hover { background: rgba(255,255,255,0.1); }
+.btn-peligro { color: var(--color-danger); border-color: var(--color-danger); }
+.btn-peligro:hover { background: #F5DEDB; }

@@ -1,9 +1,9 @@
 // Service worker: deja la app abrir sin conexión (los datos los guarda Firestore en el dispositivo).
 // Estrategia: red primero (para recibir siempre la última versión) y, si no hay red, lo guardado.
 // Nunca intercepta las llamadas a Firebase/Firestore: esas las maneja el SDK.
-const CACHE = "sismo-shell-v1";
+const CACHE = "sismo-shell-v2";
 const BASE = ["./", "index.html", "css/styles.css", "js/app.js", "js/firebase.js", "js/firebase-config.js",
-  "js/utils.js", "js/auditoria.js", "js/usuarios.js", "js/comprobante.js", "js/escaner.js", "js/informes.js",
+  "js/utils.js", "js/auditoria.js", "js/usuarios.js", "js/comprobante.js", "js/escaner.js", "js/informes.js", "js/reiniciar.js", "js/importar-consolidado.js",
   "img/logo-alcaldia.png", "img/icon-192.png", "manifest.webmanifest"];
 
 self.addEventListener("install", (e) => {

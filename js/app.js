@@ -12,6 +12,8 @@ import { initUsuarios } from "./usuarios.js";
 import { generarComprobante } from "./comprobante.js";
 import { abrirEscaner } from "./escaner.js";
 import { initInformes } from "./informes.js";
+import { initReiniciar } from "./reiniciar.js";
+import { initImportadorConsolidado } from "./importar-consolidado.js";
 
 // ---------- Estado local (se llena con los listeners en tiempo real) ----------
 let damnificados = [];
@@ -250,6 +252,7 @@ formDamnificado.addEventListener("submit", async (e) => {
     formatoIngenieros: document.getElementById("damnificado-ingenieros").value.trim(),
     tipoBien: document.getElementById("damnificado-tipobien").value.trim(),
     tenenciaVivienda: document.getElementById("damnificado-tenencia").value,
+    estadoVivienda: document.getElementById("damnificado-estado").value,
     habitantes: Number(document.getElementById("damnificado-habitantes").value) || 0,
     adultos: Number(document.getElementById("damnificado-adultos").value) || 0,
     menores: Number(document.getElementById("damnificado-menores").value) || 0,
@@ -364,6 +367,21 @@ function buscarDuplicadoDamnificado(datos, idActual) {
   return "";
 }
 
+const ETIQUETAS_AYUDAS = {
+  mercados: "Mercados", mercadosPorFamilia: "Mercados por familia", kitCruzRoja: "Kit Cruz Roja", materiales: "Materiales",
+  visitasFase1: "Visitas fase 1", casasGobernacion: "Casas Gobernación", techosGobernacion: "Techos Gobernación",
+  kitOIM: "Kit OIM", casasDelAlma: "Casas del alma", apoyoNacion: "Apoyo Nación",
+  arriendoMunicipio: "Arriendo Municipio", arriendoGobernacion: "Arriendo Gobernación",
+};
+function renderAyudasEnModal(d) {
+  const cont = document.getElementById("damnificado-ayudas");
+  const h = d.ayudasHogar || {};
+  const filas = Object.entries(ETIQUETAS_AYUDAS).filter(([k]) => h[k]);
+  cont.innerHTML = filas.length === 0
+    ? `<p class="empty-state">Este hogar no tiene ayudas registradas desde el Excel.</p>`
+    : `<p class="panel-hint">Total del hogar (suma de todos sus integrantes).</p><ul>${filas.map(([k, t]) => `<li>${t}: <strong>${num(h[k])}</strong></li>`).join("")}</ul>`;
+}
+
 function renderDamnificados() {
   const tbody = document.getElementById("tabla-damnificados");
   const filtro = document.getElementById("buscar-damnificado").value.trim().toLowerCase();
@@ -434,6 +452,8 @@ function abrirEdicionDamnificado(id) {
   document.getElementById("damnificado-ingenieros").value = d.formatoIngenieros || "";
   document.getElementById("damnificado-tipobien").value = d.tipoBien || "";
   document.getElementById("damnificado-tenencia").value = d.tenenciaVivienda || "";
+  document.getElementById("damnificado-estado").value = d.estadoVivienda || "";
+  renderAyudasEnModal(d);
   document.getElementById("damnificado-habitantes").value = d.habitantes || "";
   document.getElementById("damnificado-adultos").value = d.adultos || "";
   document.getElementById("damnificado-menores").value = d.menores || "";
@@ -2044,8 +2064,8 @@ function renderDashboardAhora() {
   // ---------- Cálculos a partir del registro ----------
   const totalDamnificados = damnificados.length;
   const totalHabitantes = damnificados.reduce((acc, d) => acc + num(d.habitantes), 0);
-  const totalColapsadas = damnificados.filter((d) => d.viviendaColapsada).length;
-  const totalAveriadas = damnificados.filter((d) => d.viviendaAveriadaTecho || d.viviendaAveriadaPared || d.viviendaAveriadaPisos).length;
+  const totalColapsadas = damnificados.filter((d) => d.viviendaColapsada || d.estadoVivienda === "Destruida").length;
+  const totalAveriadas = damnificados.filter((d) => d.estadoVivienda === "Averiada" || (d.estadoVivienda !== "Destruida" && (d.viviendaAveriadaTecho || d.viviendaAveriadaPared || d.viviendaAveriadaPisos))).length;
   const totalFamiliares = familiares.length;
   const entregasMercado = movimientos.filter((m) => m.tipo === "salida" && m.categoria === "mercado").length;
   const entregasMaterial = movimientos.filter((m) => m.tipo === "salida" && m.categoria === "material").length;
@@ -2435,6 +2455,8 @@ if ("serviceWorker" in navigator) {
 // ============================================================
 const esAdmin = () => rolActual === "admin";
 initAuditoria({ mostrarToast, esAdmin });
+initReiniciar({ mostrarToast });
+initImportadorConsolidado({ mostrarToast, estado: () => ({ damnificados }) });
 initUsuarios({ mostrarToast, esAdmin });
 initInformes({
   estado: () => ({ damnificados, inventario, movimientos, familiares, resumen }),
