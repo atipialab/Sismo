@@ -5,13 +5,23 @@ import {
 } from "./firebase.js";
 import { registrarAuditoria } from "./auditoria.js";
 
-const COLECCIONES_RESPALDO = ["damnificados", "familiares", "personas_sin_rud", "movimientos", "inventario", "resumen", "usuarios", "auditoria"];
+const COLECCIONES_RESPALDO = ["damnificados", "familiares", "personas_sin_rud", "movimientos", "inventario"];
+// Estas son opcionales: si las reglas todavía no las permiten, se omiten sin frenar el reinicio.
+const COLECCIONES_OPCIONALES = ["resumen", "usuarios", "auditoria"];
 
 async function descargarRespaldo() {
   const salida = { generado: new Date().toISOString(), por: auth.currentUser?.email || "", colecciones: {} };
   for (const nombre of COLECCIONES_RESPALDO) {
     const snap = await getDocs(collection(db, nombre));
     salida.colecciones[nombre] = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+  }
+  for (const nombre of COLECCIONES_OPCIONALES) {
+    try {
+      const snap = await getDocs(collection(db, nombre));
+      salida.colecciones[nombre] = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+    } catch (err) {
+      console.warn(`Respaldo: se omitió ${nombre}`, err);
+    }
   }
   const blob = new Blob([JSON.stringify(salida)], { type: "application/json" });
   const a = document.createElement("a");
@@ -45,6 +55,7 @@ export function initReiniciar({ mostrarToast }) {
       return;
     }
     btn.disabled = true;
+    let etapa = "respaldo";
     try {
       mostrarToast("Descargando respaldo completo…");
       const conteos = await descargarRespaldo();
@@ -56,11 +67,13 @@ export function initReiniciar({ mostrarToast }) {
       }
 
       mostrarToast("Borrando… no cierres esta pestaña.");
+      etapa = "lectura de movimientos e inventario";
       // 1) Entregas: se borran por lotes y, en el mismo lote, se devuelve su cantidad al stock.
       const movSnap = await getDocs(collection(db, "movimientos"));
       const invSnap = await getDocs(collection(db, "inventario"));
       const idsInv = new Set(invSnap.docs.map((d) => d.id));
       const salidas = movSnap.docs.filter((d) => d.data().tipo === "salida");
+      etapa = "borrado de entregas y devolución de stock";
       const LOTE = 200;
       for (let i = 0; i < salidas.length; i += LOTE) {
         const trozo = salidas.slice(i, i + LOTE);
@@ -77,6 +90,7 @@ export function initReiniciar({ mostrarToast }) {
       // 2) Personas
       const borrados = { salidas: salidas.length };
       for (const nombre of ["damnificados", "familiares", "personas_sin_rud"]) {
+        etapa = `borrado de ${nombre}`;
         const snap = await getDocs(collection(db, nombre));
         await borrarRefs(snap.docs.map((d) => d.ref));
         borrados[nombre] = snap.size;
@@ -86,7 +100,10 @@ export function initReiniciar({ mostrarToast }) {
       mostrarToast(`Listo: ${borrados.damnificados} damnificados, ${borrados.familiares} familiares, ${borrados.personas_sin_rud} sin RUD y ${borrados.salidas} entregas borrados.`);
     } catch (err) {
       console.error(err);
-      mostrarToast("El reinicio se interrumpió. Revisa los datos y vuelve a intentarlo: es seguro repetirlo.", true);
+      const motivo = err && err.code === "permission-denied"
+        ? "Firestore negó el permiso: publica las reglas nuevas (firestore.rules) y confirma que tu usuario tenga rol admin."
+        : (err && (err.code || err.message)) || "error desconocido";
+      mostrarToast(`El reinicio se interrumpió en: ${etapa}. Motivo: ${motivo}. Es seguro repetirlo.`, true);
     } finally {
       btn.disabled = false;
     }
